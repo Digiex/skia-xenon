@@ -279,17 +279,6 @@ SINT Vec<2*N,T> join(const Vec<N,T>& lo, const Vec<N,T>& hi) {
         return to_vec<N,T>(to_vext(x) - to_vext(y));
     }
     SINT Vec<N,T> operator*(const Vec<N,T>& x, const Vec<N,T>& y) {
-    #if defined(__ALTIVEC__) && !defined(__clang__)
-        // xsdk: lane by lane for integers. Xenon's VMX128 has no integer vector multiply (AltiVec's vmladduhm,
-        // vmule*, vmulo* and vmsum* were dropped), and GCC would emit them here.
-        if constexpr (std::is_integral_v<T>) {
-            VExt<N,T> v = to_vext(x), w = to_vext(y);
-            for (int i = 0; i < N; ++i) {
-                v[i] = (T)(v[i] * w[i]);
-            }
-            return to_vec<N,T>(v);
-        }
-    #endif
         return to_vec<N,T>(to_vext(x) * to_vext(y));
     }
     SINT Vec<N,T> operator/(const Vec<N,T>& x, const Vec<N,T>& y) {
