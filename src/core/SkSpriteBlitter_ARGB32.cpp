@@ -10,6 +10,7 @@
 #include "include/private/base/SkTemplates.h"
 #include "src/base/SkArenaAlloc.h"
 #include "src/core/SkBlitRow.h"
+#include "src/core/SkParallelRows.h"
 #include "src/core/SkSpriteBlitter.h"
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -40,11 +41,15 @@ public:
         SkBlitRow::Proc32 proc = fProc32;
         U8CPU             alpha = fAlpha;
 
-        do {
-            proc(dst, src, width, alpha);
-            dst = (uint32_t* SK_RESTRICT)((char*)dst + dstRB);
-            src = (const uint32_t* SK_RESTRICT)((const char*)src + srcRB);
-        } while (--height != 0);
+        SkParallelRows(0, height, width, [&](int row, int rows) {
+            uint32_t* d = (uint32_t*)((char*)dst + row * dstRB);
+            const uint32_t* s = (const uint32_t*)((const char*)src + row * srcRB);
+            do {
+                proc(d, s, width, alpha);
+                d = (uint32_t*)((char*)d + dstRB);
+                s = (const uint32_t*)((const char*)s + srcRB);
+            } while (--rows != 0);
+        });
     }
 
 private:

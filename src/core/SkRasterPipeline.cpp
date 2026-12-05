@@ -401,6 +401,41 @@ void SkRasterPipeline::append_clamp_if_normalized(const SkImageInfo& info) {
     }
 }
 
+bool SkRasterPipeline::isThreadSafe() const {
+    if (fRewindCtx) {
+        return false;
+    }
+    // The ops before SkSL's (the lowp set and highp's own), but for those that write their context.
+    static constexpr int kSkslFirst = 0
+#define M(op) + 1
+        SK_RASTER_PIPELINE_OPS_LOWP(M)
+        SK_RASTER_PIPELINE_OPS_HIGHP_ONLY(M)
+        - (0 SK_RASTER_PIPELINE_OPS_SKSL(M));
+#undef M
+    for (const StageList* st = fStages; st; st = st->prev) {
+        if ((int)st->stage >= kSkslFirst) {
+            return false;
+        }
+        switch (st->stage) {
+            case Op::decal_x: case Op::decal_y: case Op::decal_x_and_y: case Op::check_decal_mask:
+            case Op::store_src: case Op::store_src_a: case Op::store_dst: case Op::store_src_rg:
+            case Op::callback: case Op::stack_checkpoint: case Op::stack_rewind:
+            case Op::bilinear_setup: case Op::bilinear_nx: case Op::bilinear_px:
+            case Op::bilinear_ny: case Op::bilinear_py:
+            case Op::bicubic_setup: case Op::bicubic_n3x: case Op::bicubic_n1x: case Op::bicubic_p1x:
+            case Op::bicubic_p3x: case Op::bicubic_n3y: case Op::bicubic_n1y: case Op::bicubic_p1y:
+            case Op::bicubic_p3y: case Op::accumulate:
+            case Op::mipmap_linear_init: case Op::mipmap_linear_update: case Op::mipmap_linear_finish:
+            case Op::mask_2pt_conical_nan: case Op::mask_2pt_conical_degenerates:
+            case Op::set_base_pointer:
+                return false;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
 void SkRasterPipeline::append_stack_rewind() {
     if (!fRewindCtx) {
         fRewindCtx = fAlloc->make<SkRasterPipeline_RewindCtx>();

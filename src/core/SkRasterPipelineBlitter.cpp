@@ -21,6 +21,7 @@
 #include "src/core/SkEffectPriv.h"
 #include "src/core/SkMask.h"
 #include "src/core/SkMemset.h"
+#include "src/core/SkParallelRows.h"
 #include "src/core/SkRasterPipeline.h"
 #include "src/effects/colorfilters/SkColorFilterBase.h"
 #include "src/shaders/SkShaderBase.h"
@@ -70,6 +71,8 @@ private:
     std::optional<SkBlendMode> fBlendMode;
     // set to pipeline storage (for alpha) if we have a clipShader
     void*                  fClipShaderBuffer = nullptr; // "native" : float or U16
+    bool                   fBlitRectThreadSafe = false; // xsdk: fBlitRect may run in bands on several threads
+    bool                   fBlitMaskA8ThreadSafe = false; // xsdk: and fBlitMaskA8
 
     SkRasterPipeline_MemoryCtx
         fDstPtr       = {nullptr,0},  // Always points to the top-left of fDst.
@@ -379,7 +382,7 @@ void SkRasterPipelineBlitter::blitRect(int x, int y, int w, int h) {
 
 void SkRasterPipelineBlitter::blitRectWithTrace(int x, int y, int w, int h, bool trace) {
     if (fMemset2D) {
-        fMemset2D(&fDst, x,y, w,h, fMemsetColor);
+        SkParallelRows(y, h, w, [&](int y, int h) { fMemset2D(&fDst, x,y, w,h, fMemsetColor); });
         return;
     }
 
@@ -410,9 +413,14 @@ void SkRasterPipelineBlitter::blitRectWithTrace(int x, int y, int w, int h, bool
             this->append_store(&p);
         }
         fBlitRect = p.compile();
+        fBlitRectThreadSafe = p.isThreadSafe() && !fClipShaderBuffer;
     }
 
-    fBlitRect(x,y,w,h);
+    if (fBlitRectThreadSafe) {
+        SkParallelRows(y, h, w, [&](int y, int h) { fBlitRect(x,y,w,h); });
+    } else {
+        fBlitRect(x,y,w,h);
+    }
 }
 
 void SkRasterPipelineBlitter::blitAntiH(int x, int y, const SkAlpha aa[], const int16_t runs[]) {
@@ -526,6 +534,7 @@ void SkRasterPipelineBlitter::blitMask(const SkMask& mask, const SkIRect& clip) 
         }
         this->append_store(&p);
         fBlitMaskA8 = p.compile();
+        fBlitMaskA8ThreadSafe = p.isThreadSafe() && !fClipShaderBuffer;
     }
     if (mask.fFormat == SkMask::kLCD16_Format && !fBlitMaskLCD16) {
         SkRasterPipeline p(fAlloc);
@@ -581,5 +590,112 @@ void SkRasterPipelineBlitter::blitMask(const SkMask& mask, const SkIRect& clip) 
     }
 
     SkASSERT(blitter);
-    (*blitter)(clip.left(),clip.top(), clip.width(),clip.height());
+    if (mask.fFormat == SkMask::kA8_Format && fBlitMaskA8ThreadSafe) {
+        int x = clip.left(), w = clip.width();
+        SkParallelRows(clip.top(), clip.height(), w, [&](int y, int h) { (*blitter)(x,y,w,h); });
+    } else {
+        (*blitter)(clip.left(),clip.top(), clip.width(),clip.height());
+    }
 }
+
+#if defined(__XSDK__)
+#include <pthread.h>
+#include <semaphore.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+
+#include "xsdk/thread.h"
+
+// xsdk: the band pool. A worker sits on each of Xenon's hardware threads but the first caller's, waiting on its own
+// semaphore; the caller hands each worker a band, draws the first band itself, and waits for the workers' posts. A
+// band has at least kMinBandPixels pixels and kMinBandRows rows, so a hand-off (a kernel semaphore each way) is never
+// most of a band's time.
+namespace {
+constexpr int64_t kMinBandPixels = 16384;
+constexpr int     kMinBandRows   = 4;
+
+struct Band {
+    void (*fn)(void*, int, int);
+    void* ctx;
+    int   y, h;
+};
+
+struct BandPool {
+    int               workers = 0;
+    pthread_t         threads[XSDK_HARDWARE_THREADS];
+    sem_t             go[XSDK_HARDWARE_THREADS];
+    Band              bands[XSDK_HARDWARE_THREADS];
+    sem_t             done;
+    std::atomic<bool> busy{false};
+};
+
+BandPool*      gBandPool;
+pthread_once_t gBandPoolOnce = PTHREAD_ONCE_INIT;
+
+void* band_worker(void* arg) {
+    BandPool* pool = gBandPool;
+    int i = (int)(intptr_t)arg;
+    for (;;) {
+        sem_wait(&pool->go[i]);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        Band b = pool->bands[i];
+        b.fn(b.ctx, b.y, b.h);
+        std::atomic_thread_fence(std::memory_order_release);
+        sem_post(&pool->done);
+    }
+    return nullptr;
+}
+
+void make_band_pool() {
+    BandPool* pool = new BandPool;
+    sem_init(&pool->done, 0, 0);
+    gBandPool = pool;
+    uint32_t mine = xsdk_thread_hardware_thread();
+    for (uint32_t hw = 0; hw < XSDK_HARDWARE_THREADS; hw++) {
+        if (hw == mine) {
+            continue;
+        }
+        int i = pool->workers;
+        sem_init(&pool->go[i], 0, 0);
+        if (pthread_create(&pool->threads[i], nullptr, band_worker, (void*)(intptr_t)i) != 0) {
+            sem_destroy(&pool->go[i]);
+            break;
+        }
+        xsdk_thread_place(xsdk_pthread_handle(pool->threads[i]), hw);
+        pool->workers++;
+    }
+}
+}  // namespace
+
+void SkXsdkParallelRows(int y, int h, int w, void (*fn)(void*, int, int), void* ctx) {
+    int64_t bands = std::min<int64_t>((int64_t)w * h / kMinBandPixels, h / kMinBandRows);
+    if (bands >= 2) {
+        pthread_once(&gBandPoolOnce, make_band_pool);
+        bands = std::min<int64_t>(bands, gBandPool->workers + 1);
+    }
+    bool idle = false;
+    if (bands < 2 || !gBandPool->busy.compare_exchange_strong(idle, true, std::memory_order_acquire)) {
+        fn(ctx, y, h);
+        return;
+    }
+    BandPool* pool = gBandPool;
+    int n = (int)bands, rows = h / n, extra = h % n;
+    int first = rows + (extra > 0), next = y + first;
+    for (int i = 1; i < n; i++) {
+        int bh = rows + (i < extra);
+        pool->bands[i - 1] = {fn, ctx, next, bh};
+        next += bh;
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    for (int i = 1; i < n; i++) {
+        sem_post(&pool->go[i - 1]);
+    }
+    fn(ctx, y, first);
+    for (int i = 1; i < n; i++) {
+        sem_wait(&pool->done);
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    pool->busy.store(false, std::memory_order_release);
+}
+#endif

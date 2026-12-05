@@ -24,6 +24,7 @@
 #include "src/core/SkCoreBlitters.h"
 #include "src/core/SkMask.h"
 #include "src/core/SkMemset.h"
+#include "src/core/SkParallelRows.h"
 #include "src/shaders/SkShaderBase.h"
 
 #include <cstddef>
@@ -893,14 +894,18 @@ void SkARGB32_Blitter::blitRect(int x, int y, int width, int height) {
     uint32_t    color = fPMColor;
     size_t      rowBytes = fDevice.rowBytes();
 
-    if (SkGetPackedA32(fPMColor) == 0xFF) {
-        SkOpts::rect_memset32(device, color, width, rowBytes, height);
-    } else {
-        while (height --> 0) {
-            SkBlitRow::Color32(device, width, color);
-            device = (uint32_t*)((char*)device + rowBytes);
+    bool opaque = SkGetPackedA32(fPMColor) == 0xFF;
+    SkParallelRows(0, height, width, [&](int row, int rows) {
+        uint32_t* d = (uint32_t*)((char*)device + row * rowBytes);
+        if (opaque) {
+            SkOpts::rect_memset32(d, color, width, rowBytes, rows);
+        } else {
+            while (rows --> 0) {
+                SkBlitRow::Color32(d, width, color);
+                d = (uint32_t*)((char*)d + rowBytes);
+            }
         }
-    }
+    });
 }
 
 #if defined _WIN32

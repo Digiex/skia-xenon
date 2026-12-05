@@ -26,11 +26,21 @@
 #include "src/core/SkImageFilterTypes.h"
 #include "src/core/SkImageFilter_Base.h"
 #include "src/core/SkReadBuffer.h"
+#include "src/core/SkParallelRows.h"
 #include "src/core/SkSpecialImage.h"
 #include "src/core/SkWriteBuffer.h"
 
 #include <algorithm>
 #include <cmath>
+
+#if defined(__XSDK__) && defined(__ALTIVEC__)
+    #define SK_BLUR_VMX 1
+    #include <altivec.h>
+    // altivec.h's context-sensitive keywords; it allows undefining them for C++.
+    #undef vector
+    #undef pixel
+    #undef bool
+#endif
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -400,7 +410,16 @@ public:
         , fBuffer1{buffer1}
         , fBuffer2{buffer2}
         , fBuffersEnd{buffersEnd}
-        , fDivider(divisor) {}
+        , fDivider(divisor)
+#if defined(SK_BLUR_VMX)
+        // ScaledDividerU32's factor, round(2^32 / divisor), over 2^32; exact in a float once divisor > 256. The
+        // largest numerator is 255 * divisor plus half the divisor.
+        , fVmxScale((float)std::round((1.0 / divisor) * (1ull << 32)) * 0x1p-32f)
+        // Checked against ScaledDividerU32 for every numerator a pass can produce (up to 255 * divisor plus half):
+        // the same quotient for windows 7 through 19 (divisors 343 to 6859); past those it is one more in rare cases.
+        , fVmx(divisor > 256 && divisor <= 6859)
+#endif
+        {}
 
 private:
     void startBlur() override {
@@ -456,6 +475,12 @@ private:
     //    buffer0[i] = leading edge
     void blurSegment(
             int n, const uint32_t* src, int srcStride, uint32_t* dst, int dstStride) override {
+#if defined(SK_BLUR_VMX)
+        if (fVmx) {
+            this->blurSegmentVMX(n, src, srcStride, dst, dstStride);
+            return;
+        }
+#endif
         skvx::Vec<4, uint32_t>* buffer0Cursor = fBuffer0Cursor;
         skvx::Vec<4, uint32_t>* buffer1Cursor = fBuffer1Cursor;
         skvx::Vec<4, uint32_t>* buffer2Cursor = fBuffer2Cursor;
@@ -520,11 +545,89 @@ private:
         sum2.store(fSum2);
     }
 
+#if defined(SK_BLUR_VMX)
+    // blurSegment's loop with the sums in VMX registers. The circular buffers are 16-byte aligned (their
+    // allocations are aligned to skvx::Vec<4, uint32_t>), and a pixel is 4-byte aligned.
+    void blurSegmentVMX(int n, const uint32_t* src, int srcStride, uint32_t* dst, int dstStride) {
+        using VU  = __vector unsigned int;
+        using VU8 = __vector unsigned char;
+        using VF  = __vector float;
+        const VU   zero   = vec_splat_u32(0);
+        // A pixel's bytes (from lvlx, at the front) to four words; and the four words' low bytes back to one word,
+        // in every slot so stvewx finds it wherever dst falls.
+        const VU8  expand = {16, 16, 16, 0, 16, 16, 16, 1, 16, 16, 16, 2, 16, 16, 16, 3};
+        const VU8  pack   = {3, 7, 11, 15, 3, 7, 11, 15, 3, 7, 11, 15, 3, 7, 11, 15};
+        const VF   scale  = {fVmxScale, fVmxScale, fVmxScale, fVmxScale};
+        const VF   fzero  = (VF)zero;
+
+        auto* b0 = reinterpret_cast<uint32_t*>(fBuffer0Cursor);
+        auto* b1 = reinterpret_cast<uint32_t*>(fBuffer1Cursor);
+        auto* b2 = reinterpret_cast<uint32_t*>(fBuffer2Cursor);
+        auto* const start0 = reinterpret_cast<uint32_t*>(fBuffer0);
+        auto* const start1 = reinterpret_cast<uint32_t*>(fBuffer1);
+        auto* const start2 = reinterpret_cast<uint32_t*>(fBuffer2);
+        auto* const end    = reinterpret_cast<uint32_t*>(fBuffersEnd);
+        VU sum0, sum1, sum2;
+        memcpy(&sum0, fSum0, sizeof(sum0));
+        memcpy(&sum1, fSum1, sizeof(sum1));
+        memcpy(&sum2, fSum2, sizeof(sum2));
+
+        auto step = [&](VU lead) {
+            sum0 = vec_add(sum0, lead);
+            sum1 = vec_add(sum1, sum0);
+            sum2 = vec_add(sum2, sum1);
+            VU blurred = vec_ctu(vec_madd(vec_ctf(sum2, 0), scale, fzero), 0);
+
+            sum2 = vec_sub(sum2, vec_ld(0, b2));
+            vec_st(sum1, 0, b2);
+            b2 = b2 + 4 < end ? b2 + 4 : start2;
+            sum1 = vec_sub(sum1, vec_ld(0, b1));
+            vec_st(sum0, 0, b1);
+            b1 = b1 + 4 < start2 ? b1 + 4 : start1;
+            sum0 = vec_sub(sum0, vec_ld(0, b0));
+            vec_st(lead, 0, b0);
+            b0 = b0 + 4 < start1 ? b0 + 4 : start0;
+            return blurred;
+        };
+        auto load = [&](const uint32_t* p) {
+            return (VU)vec_perm(vec_lvlx(0, (const unsigned char*)p), (VU8)zero, expand);
+        };
+        auto store = [&](VU v, uint32_t* p) {
+            vec_ste((VU)vec_perm((VU8)v, (VU8)v, pack), 0, (unsigned int*)p);
+        };
+
+        if (!src && !dst) {
+            while (n --> 0) { (void)step(zero); }
+        } else if (src && !dst) {
+            while (n --> 0) { (void)step(load(src)); src += srcStride; }
+        } else if (!src && dst) {
+            while (n --> 0) { store(step(zero), dst); dst += dstStride; }
+        } else {
+            while (n --> 0) {
+                store(step(load(src)), dst);
+                src += srcStride;
+                dst += dstStride;
+            }
+        }
+
+        fBuffer0Cursor = reinterpret_cast<skvx::Vec<4, uint32_t>*>(b0);
+        fBuffer1Cursor = reinterpret_cast<skvx::Vec<4, uint32_t>*>(b1);
+        fBuffer2Cursor = reinterpret_cast<skvx::Vec<4, uint32_t>*>(b2);
+        memcpy(fSum0, &sum0, sizeof(sum0));
+        memcpy(fSum1, &sum1, sizeof(sum1));
+        memcpy(fSum2, &sum2, sizeof(sum2));
+    }
+#endif
+
     skvx::Vec<4, uint32_t>* const fBuffer0;
     skvx::Vec<4, uint32_t>* const fBuffer1;
     skvx::Vec<4, uint32_t>* const fBuffer2;
     skvx::Vec<4, uint32_t>* const fBuffersEnd;
     const skvx::ScaledDividerU32 fDivider;
+#if defined(SK_BLUR_VMX)
+    const float fVmxScale;
+    const bool  fVmx;
+#endif
 
     // blur state
     char fSum0[sizeof(skvx::Vec<4, uint32_t>)];
@@ -830,9 +933,17 @@ sk_sp<SkSpecialImage> cpu_blur(const skif::Context& ctx,
     if (!dst.tryAllocPixels(src.info().makeWH(dstBounds.width(), dstBounds.height()))) {
         return nullptr;
     }
+#if defined(__XSDK__)
+    // xsdk: the X pass writes every row of dst it covers, so only the rows outside it (the Y pass's padding) are
+    // cleared, below; clearing it all was 4 ms of a 1128x656 blur.
+    if (makerX->window() <= 1) {
+        dst.eraseColor(SK_ColorTRANSPARENT);
+    }
+#else
     dst.eraseColor(SK_ColorTRANSPARENT);
+#endif
 
-    auto buffer = alloc.makeBytesAlignedTo(std::max(makerX->bufferSizeBytes(),
+    [[maybe_unused]] auto buffer = alloc.makeBytesAlignedTo(std::max(makerX->bufferSizeBytes(),
                                                     makerY->bufferSizeBytes()),
                                            alignof(skvx::Vec<4, uint32_t>));
 
@@ -855,18 +966,32 @@ sk_sp<SkSpecialImage> cpu_blur(const skif::Context& ctx,
 
         auto srcAddr = src.getAddr32(0, loopStart - srcBounds.top());
         auto dstAddr = dst.getAddr32(0, loopStart - dstBounds.top());
-
-        // Iterate over each row to calculate 1D blur along X.
-        Pass* pass = makerX->makePass(buffer, &alloc);
-        for (int y = loopStart; y < loopEnd; ++y) {
-            pass->blur(srcBounds.left()  - dstBounds.left(),
-                       srcBounds.right() - dstBounds.left(),
-                       dstBounds.width(),
-                       srcAddr, 1,
-                       dstAddr, 1);
-            srcAddr += src.rowBytesAsPixels();
-            dstAddr += dst.rowBytesAsPixels();
+#if defined(__XSDK__)
+        for (int y = 0; y < dstBounds.height(); ++y) {
+            if (y < loopStart - dstBounds.top() || y >= loopEnd - dstBounds.top()) {
+                memset(dst.getAddr32(0, y), 0, dstBounds.width() * sizeof(uint32_t));
+            }
         }
+#endif
+
+        // Iterate over each row to calculate 1D blur along X. xsdk: in bands of rows across the hardware threads.
+        SkParallelRows(0, loopEnd - loopStart, dstBounds.width(), [&](int row, int rows) {
+            SkSTArenaAlloc<256> bandAlloc;
+            Pass* pass = makerX->makePass(
+                    bandAlloc.makeBytesAlignedTo(makerX->bufferSizeBytes(), alignof(skvx::Vec<4, uint32_t>)),
+                    &bandAlloc);
+            auto s = srcAddr + row * src.rowBytesAsPixels();
+            auto d = dstAddr + row * dst.rowBytesAsPixels();
+            for (int y = 0; y < rows; ++y) {
+                pass->blur(srcBounds.left()  - dstBounds.left(),
+                           srcBounds.right() - dstBounds.left(),
+                           dstBounds.width(),
+                           s, 1,
+                           d, 1);
+                s += src.rowBytesAsPixels();
+                d += dst.rowBytesAsPixels();
+            }
+        });
 
         // Set up the Y pass to blur from the full dst into the non-outset portion of dst
         src = dst;
@@ -887,16 +1012,24 @@ sk_sp<SkSpecialImage> cpu_blur(const skif::Context& ctx,
         auto srcAddr = src.getAddr32(loopStart - srcBounds.left(), 0);
         auto dstAddr = dst.getAddr32(loopStart - dstBounds.left(), dstYOffset);
 
-        Pass* pass = makerY->makePass(buffer, &alloc);
-        for (int x = loopStart; x < loopEnd; ++x) {
-            pass->blur(srcBounds.top()    - dstBounds.top(),
-                       srcBounds.bottom() - dstBounds.top(),
-                       dstBounds.height(),
-                       srcAddr, src.rowBytesAsPixels(),
-                       dstAddr, dst.rowBytesAsPixels());
-            srcAddr += 1;
-            dstAddr += 1;
-        }
+        // xsdk: in bands of columns across the hardware threads.
+        SkParallelRows(0, loopEnd - loopStart, dstBounds.height(), [&](int col, int cols) {
+            SkSTArenaAlloc<256> bandAlloc;
+            Pass* pass = makerY->makePass(
+                    bandAlloc.makeBytesAlignedTo(makerY->bufferSizeBytes(), alignof(skvx::Vec<4, uint32_t>)),
+                    &bandAlloc);
+            auto s = srcAddr + col;
+            auto d = dstAddr + col;
+            for (int x = 0; x < cols; ++x) {
+                pass->blur(srcBounds.top()    - dstBounds.top(),
+                           srcBounds.bottom() - dstBounds.top(),
+                           dstBounds.height(),
+                           s, src.rowBytesAsPixels(),
+                           d, dst.rowBytesAsPixels());
+                s += 1;
+                d += 1;
+            }
+        });
     }
 
     originalDstBounds.offset(-dstOrigin); // Make relative to dst's pixels

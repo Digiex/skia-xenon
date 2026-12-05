@@ -132,6 +132,11 @@ public:
 
     bool empty() const { return fStages == nullptr; }
 
+    // Whether the pipeline may run over different rows on several threads at once: none of its stages writes its
+    // context (SkSL's slots, the samplers' and decal tiles' scratch, callbacks, the stack rewind). xsdk's blitters
+    // split large blits into bands across threads when it is.
+    bool isThreadSafe() const;
+
 private:
     bool build_lowp_pipeline(SkRasterPipelineStage* ip) const;
     void build_highp_pipeline(SkRasterPipelineStage* ip) const;

@@ -21,6 +21,7 @@
 #include "src/core/SkColorSpaceXformSteps.h"
 #include "src/core/SkCoreBlitters.h"
 #include "src/core/SkImageInfoPriv.h"
+#include "src/core/SkParallelRows.h"
 #include "src/core/SkRasterPipeline.h"
 #include "src/core/SkRasterPipelineOpContexts.h"
 #include "src/core/SkRasterPipelineOpList.h"
@@ -108,11 +109,15 @@ public:
         const size_t srcRB = fSource.rowBytes();
         const size_t bytesToCopy = width << fSource.shiftPerPixel();
 
-        while (height --> 0) {
-            memcpy(dst, src, bytesToCopy);
-            dst += dstRB;
-            src += srcRB;
-        }
+        SkParallelRows(0, height, width, [&](int row, int rows) {
+            char* d = dst + row * dstRB;
+            const char* s = src + row * srcRB;
+            while (rows --> 0) {
+                memcpy(d, s, bytesToCopy);
+                d += dstRB;
+                s += srcRB;
+            }
+        });
     }
 
 private:
