@@ -45,6 +45,17 @@ static inline skvx::float4 Sk4f_fromL32(uint32_t px) {
     return skvx::cast<float>(skvx::byte4::Load(&px)) * (1 / 255.0f);
 }
 
+// An SkColor is a 32-bit ARGB value, not four bytes in memory: lane i is bits 8i to 8i+7 of the value (B, G, R, A),
+// which on a big-endian CPU isn't the byte at offset i that Sk4f_fromL32 reads.
+static inline skvx::float4 Sk4f_fromColor(uint32_t c) {
+#if defined(SK_CPU_BENDIAN)
+    return skvx::float4((float)(c & 0xff), (float)((c >> 8) & 0xff), (float)((c >> 16) & 0xff), (float)(c >> 24)) *
+           (1 / 255.0f);
+#else
+    return Sk4f_fromL32(c);
+#endif
+}
+
 static inline uint32_t Sk4f_toL32(const skvx::float4& px) {
     uint32_t l32;
     // For the expected positive color values, the +0.5 before the pin and cast effectively rounds
@@ -52,4 +63,13 @@ static inline uint32_t Sk4f_toL32(const skvx::float4& px) {
     skvx::cast<uint8_t>(skvx::pin(px * 255.f + 0.5f, skvx::float4(0.f), skvx::float4(255.f)))
                        .store(&l32);
     return l32;
+}
+
+static inline uint32_t Sk4f_toColor(const skvx::float4& px) {
+#if defined(SK_CPU_BENDIAN)
+    uint32_t b = Sk4f_toL32(px);
+    return (b >> 24) | ((b >> 8) & 0xff00) | ((b << 8) & 0xff0000) | (b << 24);
+#else
+    return Sk4f_toL32(px);
+#endif
 }

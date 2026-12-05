@@ -1436,14 +1436,33 @@ SI void from_4444(U16 _4444, F* r, F* g, F* b, F* a) {
     *b = cast(wide & (15<< 4)) * (1.0f / (15<< 4));
     *a = cast(wide & (15<< 0)) * (1.0f / (15<< 0));
 }
+// A pixel's channels are in memory in the same order on either endianness: on big-endian, a word loaded from bytes
+// gets them the other way round, so the loads and stores of byte channels swap bytes, and of 16-bit channels swap the
+// channels (each one a native uint16_t, as store4 writes them).
+#if defined(SK_CPU_BENDIAN)
+SI U32 memory_order_8888(U32 v) {
+    return (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);
+}
+SI U16 memory_order_88(U16 v) { return (U16)((v >> 8) | (v << 8)); }
+SI U32 memory_order_1616(U32 v) { return (v >> 16) | (v << 16); }
+SI U64 memory_order_16161616(U64 v) {
+    return (v >> 48) | ((v >> 16) & 0xffff0000) | ((v << 16) & 0xffff00000000) | (v << 48);
+}
+#else
+SI U32 memory_order_8888(U32 v) { return v; }
+SI U16 memory_order_88(U16 v) { return v; }
+SI U32 memory_order_1616(U32 v) { return v; }
+SI U64 memory_order_16161616(U64 v) { return v; }
+#endif
 SI void from_8888(U32 _8888, F* r, F* g, F* b, F* a) {
+    _8888 = memory_order_8888(_8888);
     *r = cast((_8888      ) & 0xff) * (1/255.0f);
     *g = cast((_8888 >>  8) & 0xff) * (1/255.0f);
     *b = cast((_8888 >> 16) & 0xff) * (1/255.0f);
     *a = cast((_8888 >> 24)       ) * (1/255.0f);
 }
 SI void from_88(U16 _88, F* r, F* g) {
-    U32 wide = expand(_88);
+    U32 wide = expand(memory_order_88(_88));
     *r = cast((wide      ) & 0xff) * (1/255.0f);
     *g = cast((wide >>  8) & 0xff) * (1/255.0f);
 }
@@ -1469,10 +1488,12 @@ SI void from_10x6(U64 _10x6, F* r, F* g, F* b, F* a) {
     *a = cast64((_10x6 >> 54) & 0x3ff) * (1/1023.0f);
 }
 SI void from_1616(U32 _1616, F* r, F* g) {
+    _1616 = memory_order_1616(_1616);
     *r = cast((_1616      ) & 0xffff) * (1/65535.0f);
     *g = cast((_1616 >> 16) & 0xffff) * (1/65535.0f);
 }
 SI void from_16161616(U64 _16161616, F* r, F* g, F* b, F* a) {
+    _16161616 = memory_order_16161616(_16161616);
     *r = cast64((_16161616      ) & 0xffff) * (1/65535.0f);
     *g = cast64((_16161616 >> 16) & 0xffff) * (1/65535.0f);
     *b = cast64((_16161616 >> 32) & 0xffff) * (1/65535.0f);
@@ -2010,7 +2031,7 @@ STAGE(luminosity, NoCtx) {
 STAGE(srcover_rgba_8888, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<uint32_t>(ctx, dx,dy);
 
-    U32 dst = load<U32>(ptr, tail);
+    U32 dst = memory_order_8888(load<U32>(ptr, tail));
     dr = cast((dst      ) & 0xff);
     dg = cast((dst >>  8) & 0xff);
     db = cast((dst >> 16) & 0xff);
@@ -2029,7 +2050,7 @@ STAGE(srcover_rgba_8888, const SkRasterPipeline_MemoryCtx* ctx) {
         | to_unorm(g, 1, 255) <<  8
         | to_unorm(b, 1, 255) << 16
         | to_unorm(a, 1, 255) << 24;
-    store(ptr, dst, tail);
+    store(ptr, memory_order_8888(dst), tail);
 }
 
 SI F clamp_01_(F v) { return min(max(0.0f, v), 1.0f); }
@@ -2554,7 +2575,7 @@ STAGE(store_8888, const SkRasterPipeline_MemoryCtx* ctx) {
            | to_unorm(g, 255) <<  8
            | to_unorm(b, 255) << 16
            | to_unorm(a, 255) << 24;
-    store(ptr, px, tail);
+    store(ptr, memory_order_8888(px), tail);
 }
 
 STAGE(load_rg88, const SkRasterPipeline_MemoryCtx* ctx) {
@@ -2579,7 +2600,7 @@ STAGE(gather_rg88, const SkRasterPipeline_GatherCtx* ctx) {
 STAGE(store_rg88, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<uint16_t>(ctx, dx, dy);
     U16 px = pack( to_unorm(r, 255) | to_unorm(g, 255) <<  8 );
-    store(ptr, px, tail);
+    store(ptr, memory_order_88(px), tail);
 }
 
 STAGE(load_a16, const SkRasterPipeline_MemoryCtx* ctx) {
@@ -2628,7 +2649,7 @@ STAGE(store_rg1616, const SkRasterPipeline_MemoryCtx* ctx) {
 
     U32 px = to_unorm(r, 65535)
            | to_unorm(g, 65535) <<  16;
-    store(ptr, px, tail);
+    store(ptr, memory_order_1616(px), tail);
 }
 
 STAGE(load_16161616, const SkRasterPipeline_MemoryCtx* ctx) {
@@ -2770,10 +2791,18 @@ STAGE(store_f16, const SkRasterPipeline_MemoryCtx* ctx) {
 STAGE(store_u16_be, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<uint16_t>(ctx, 4*dx,dy);
 
+#if defined(SK_CPU_BENDIAN)
+    // Already big-endian.
+    U16 R = pack(to_unorm(r, 65535)),
+        G = pack(to_unorm(g, 65535)),
+        B = pack(to_unorm(b, 65535)),
+        A = pack(to_unorm(a, 65535));
+#else
     U16 R = bswap(pack(to_unorm(r, 65535))),
         G = bswap(pack(to_unorm(g, 65535))),
         B = bswap(pack(to_unorm(b, 65535))),
         A = bswap(pack(to_unorm(a, 65535)));
+#endif
 
     store4(ptr,tail, R,G,B,A);
 }

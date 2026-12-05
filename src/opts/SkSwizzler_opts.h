@@ -20,48 +20,59 @@
 
 namespace SK_OPTS_NS {
 
+// The portable routines take a pixel as a word with its first byte lowest. On big-endian (xsdk), a word loaded from
+// a pixel's bytes has its first byte highest, so each word read or written is swapped: the pixel's bytes keep their
+// order in memory.
+static inline uint32_t swizzle_memory_order(uint32_t v) {
+#if defined(SK_CPU_BENDIAN)
+    return (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);
+#else
+    return v;
+#endif
+}
+
 static void RGBA_to_rgbA_portable(uint32_t* dst, const uint32_t* src, int count) {
     for (int i = 0; i < count; i++) {
-        uint8_t a = (src[i] >> 24) & 0xFF,
-                b = (src[i] >> 16) & 0xFF,
-                g = (src[i] >>  8) & 0xFF,
-                r = (src[i] >>  0) & 0xFF;
+        uint8_t a = (swizzle_memory_order(src[i]) >> 24) & 0xFF,
+                b = (swizzle_memory_order(src[i]) >> 16) & 0xFF,
+                g = (swizzle_memory_order(src[i]) >>  8) & 0xFF,
+                r = (swizzle_memory_order(src[i]) >>  0) & 0xFF;
         b = (b*a+127)/255;
         g = (g*a+127)/255;
         r = (r*a+127)/255;
-        dst[i] = (uint32_t)a << 24
+        dst[i] = swizzle_memory_order((uint32_t)a << 24
                | (uint32_t)b << 16
                | (uint32_t)g <<  8
-               | (uint32_t)r <<  0;
+               | (uint32_t)r <<  0);
     }
 }
 
 static void RGBA_to_bgrA_portable(uint32_t* dst, const uint32_t* src, int count) {
     for (int i = 0; i < count; i++) {
-        uint8_t a = (src[i] >> 24) & 0xFF,
-                b = (src[i] >> 16) & 0xFF,
-                g = (src[i] >>  8) & 0xFF,
-                r = (src[i] >>  0) & 0xFF;
+        uint8_t a = (swizzle_memory_order(src[i]) >> 24) & 0xFF,
+                b = (swizzle_memory_order(src[i]) >> 16) & 0xFF,
+                g = (swizzle_memory_order(src[i]) >>  8) & 0xFF,
+                r = (swizzle_memory_order(src[i]) >>  0) & 0xFF;
         b = (b*a+127)/255;
         g = (g*a+127)/255;
         r = (r*a+127)/255;
-        dst[i] = (uint32_t)a << 24
+        dst[i] = swizzle_memory_order((uint32_t)a << 24
                | (uint32_t)r << 16
                | (uint32_t)g <<  8
-               | (uint32_t)b <<  0;
+               | (uint32_t)b <<  0);
     }
 }
 
 static void RGBA_to_BGRA_portable(uint32_t* dst, const uint32_t* src, int count) {
     for (int i = 0; i < count; i++) {
-        uint8_t a = (src[i] >> 24) & 0xFF,
-                b = (src[i] >> 16) & 0xFF,
-                g = (src[i] >>  8) & 0xFF,
-                r = (src[i] >>  0) & 0xFF;
-        dst[i] = (uint32_t)a << 24
+        uint8_t a = (swizzle_memory_order(src[i]) >> 24) & 0xFF,
+                b = (swizzle_memory_order(src[i]) >> 16) & 0xFF,
+                g = (swizzle_memory_order(src[i]) >>  8) & 0xFF,
+                r = (swizzle_memory_order(src[i]) >>  0) & 0xFF;
+        dst[i] = swizzle_memory_order((uint32_t)a << 24
                | (uint32_t)r << 16
                | (uint32_t)g <<  8
-               | (uint32_t)b <<  0;
+               | (uint32_t)b <<  0);
     }
 }
 
@@ -70,10 +81,10 @@ static void grayA_to_RGBA_portable(uint32_t dst[], const uint8_t* src, int count
         uint8_t g = src[0],
                 a = src[1];
         src += 2;
-        dst[i] = (uint32_t)a << 24
+        dst[i] = swizzle_memory_order((uint32_t)a << 24
                | (uint32_t)g << 16
                | (uint32_t)g <<  8
-               | (uint32_t)g <<  0;
+               | (uint32_t)g <<  0);
     }
 }
 
@@ -83,43 +94,43 @@ static void grayA_to_rgbA_portable(uint32_t dst[], const uint8_t* src, int count
                 a = src[1];
         src += 2;
         g = (g*a+127)/255;
-        dst[i] = (uint32_t)a << 24
+        dst[i] = swizzle_memory_order((uint32_t)a << 24
                | (uint32_t)g << 16
                | (uint32_t)g <<  8
-               | (uint32_t)g <<  0;
+               | (uint32_t)g <<  0);
     }
 }
 
 static void inverted_CMYK_to_RGB1_portable(uint32_t* dst, const uint32_t* src, int count) {
     for (int i = 0; i < count; i++) {
-        uint8_t k = (src[i] >> 24) & 0xFF,
-                y = (src[i] >> 16) & 0xFF,
-                m = (src[i] >>  8) & 0xFF,
-                c = (src[i] >>  0) & 0xFF;
+        uint8_t k = (swizzle_memory_order(src[i]) >> 24) & 0xFF,
+                y = (swizzle_memory_order(src[i]) >> 16) & 0xFF,
+                m = (swizzle_memory_order(src[i]) >>  8) & 0xFF,
+                c = (swizzle_memory_order(src[i]) >>  0) & 0xFF;
         // See comments in SkSwizzler.cpp for details on the conversion formula.
         uint8_t b = (y*k+127)/255,
                 g = (m*k+127)/255,
                 r = (c*k+127)/255;
-        dst[i] = (uint32_t)0xFF << 24
+        dst[i] = swizzle_memory_order((uint32_t)0xFF << 24
                | (uint32_t)   b << 16
                | (uint32_t)   g <<  8
-               | (uint32_t)   r <<  0;
+               | (uint32_t)   r <<  0);
     }
 }
 
 static void inverted_CMYK_to_BGR1_portable(uint32_t* dst, const uint32_t* src, int count) {
     for (int i = 0; i < count; i++) {
-        uint8_t k = (src[i] >> 24) & 0xFF,
-                y = (src[i] >> 16) & 0xFF,
-                m = (src[i] >>  8) & 0xFF,
-                c = (src[i] >>  0) & 0xFF;
+        uint8_t k = (swizzle_memory_order(src[i]) >> 24) & 0xFF,
+                y = (swizzle_memory_order(src[i]) >> 16) & 0xFF,
+                m = (swizzle_memory_order(src[i]) >>  8) & 0xFF,
+                c = (swizzle_memory_order(src[i]) >>  0) & 0xFF;
         uint8_t b = (y*k+127)/255,
                 g = (m*k+127)/255,
                 r = (c*k+127)/255;
-        dst[i] = (uint32_t)0xFF << 24
+        dst[i] = swizzle_memory_order((uint32_t)0xFF << 24
                | (uint32_t)   r << 16
                | (uint32_t)   g <<  8
-               | (uint32_t)   b <<  0;
+               | (uint32_t)   b <<  0);
     }
 }
 
@@ -847,10 +858,10 @@ static void inverted_cmyk_to(Format format, uint32_t* dst, const uint32_t* src, 
 // Basically as above, but we found no benefit from AVX-512 for gray_to_RGB1.
 static void gray_to_RGB1_portable(uint32_t dst[], const uint8_t* src, int count) {
     for (int i = 0; i < count; i++) {
-        dst[i] = (uint32_t)0xFF   << 24
+        dst[i] = swizzle_memory_order((uint32_t)0xFF   << 24
                | (uint32_t)src[i] << 16
                | (uint32_t)src[i] <<  8
-               | (uint32_t)src[i] <<  0;
+               | (uint32_t)src[i] <<  0);
     }
 }
 #if defined(SK_ARM_HAS_NEON)
@@ -976,10 +987,10 @@ static void RGB_to_RGB1_portable(uint32_t dst[], const uint8_t* src, int count) 
                 g = src[1],
                 b = src[2];
         src += 3;
-        dst[i] = (uint32_t)0xFF << 24
+        dst[i] = swizzle_memory_order((uint32_t)0xFF << 24
                | (uint32_t)b    << 16
                | (uint32_t)g    <<  8
-               | (uint32_t)r    <<  0;
+               | (uint32_t)r    <<  0);
     }
 }
 static void RGB_to_BGR1_portable(uint32_t dst[], const uint8_t* src, int count) {
@@ -988,10 +999,10 @@ static void RGB_to_BGR1_portable(uint32_t dst[], const uint8_t* src, int count) 
                 g = src[1],
                 b = src[2];
         src += 3;
-        dst[i] = (uint32_t)0xFF << 24
+        dst[i] = swizzle_memory_order((uint32_t)0xFF << 24
                | (uint32_t)r    << 16
                | (uint32_t)g    <<  8
-               | (uint32_t)b    <<  0;
+               | (uint32_t)b    <<  0);
     }
 }
 #if defined(SK_ARM_HAS_NEON)

@@ -221,26 +221,26 @@ SkColor SkPixmap::getColor(int x, int y) const {
             return toColor(c);
         }
         case kR8G8_unorm_SkColorType: {
-            uint16_t value = *this->addr16(x, y);
-            return (uint32_t)( ((value >>  0) & 0xff) ) << 16
-                 | (uint32_t)( ((value >>  8) & 0xff) ) <<  8
+            const uint8_t* rg = (const uint8_t*)this->addr16(x, y);
+            return (uint32_t)rg[0] << 16
+                 | (uint32_t)rg[1] <<  8
                  | 0xff000000;
         }
         case kR16G16_unorm_SkColorType: {
-            uint32_t value = *this->addr32(x, y);
-            return (uint32_t)( ((value >>  0) & 0xffff) * (255/65535.0f) ) << 16
-                 | (uint32_t)( ((value >> 16) & 0xffff) * (255/65535.0f) ) <<  8
+            const uint16_t* rg = (const uint16_t*)this->addr32(x, y);
+            return (uint32_t)( rg[0] * (255/65535.0f) ) << 16
+                 | (uint32_t)( rg[1] * (255/65535.0f) ) <<  8
                  | 0xff000000;
         }
         case kR16G16_float_SkColorType: {
-            uint32_t value = *this->addr32(x, y);
-            uint32_t r = 255 * SkHalfToFloat((value >>  0) & 0xffff);
-            uint32_t g = 255 * SkHalfToFloat((value >> 16) & 0xffff);
+            const uint16_t* rg = (const uint16_t*)this->addr32(x, y);
+            uint32_t r = 255 * SkHalfToFloat(rg[0]);
+            uint32_t g = 255 * SkHalfToFloat(rg[1]);
             return (r << 16) | (g << 8) | 0xff000000;
         }
         case kRGB_888x_SkColorType: {
             uint32_t value = *this->addr32(x, y);
-            return SkSwizzle_RB(value | 0xff000000);
+            return SkSwizzle_RB(value | (0xffu << SK_A32_SHIFT));
         }
         case kBGRA_8888_SkColorType: {
             uint32_t value = *this->addr32(x, y);
@@ -355,7 +355,7 @@ SkColor SkPixmap::getColor(int x, int y) const {
                 p4 = p4 * skvx::float4(inva, inva, inva, 1);
             }
             // p4 is RGBA, but we want BGRA, so we need to swap next
-            return Sk4f_toL32(swizzle_rb(p4));
+            return Sk4f_toColor(swizzle_rb(p4));
         }
         case kRGBA_F32_SkColorType: {
             const float* rgba =
@@ -367,7 +367,7 @@ SkColor SkPixmap::getColor(int x, int y) const {
                 p4 = p4 * skvx::float4(inva, inva, inva, 1);
             }
             // p4 is RGBA, but we want BGRA, so we need to swap next
-            return Sk4f_toL32(swizzle_rb(p4));
+            return Sk4f_toColor(swizzle_rb(p4));
         }
         case kUnknown_SkColorType:
             break;
@@ -775,6 +775,12 @@ bool SkPixmap::erase(const SkColor4f& color, const SkIRect* subset) const {
         unsigned shift = SkColorTypeShiftPerPixel(this->colorType());
         SkASSERT(shift < std::size(procs));
         auto proc = procs[shift];
+#if defined(SK_CPU_BENDIAN)
+        // The pixel is in dstPixel[0]'s first bytes, its top bits here; the procs take it from the bottom.
+        if (shift < 3) {
+            dstPixel[0] >>= 64 - (8 << shift);
+        }
+#endif
 
         for (int y = clip.fTop; y < clip.fBottom; ++y) {
             proc(this->writable_addr(clip.fLeft, y), dstPixel[0], clip.width());

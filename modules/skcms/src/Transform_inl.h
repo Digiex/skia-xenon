@@ -218,6 +218,29 @@ SI U64 swap_endian_16x4(const U64& rgba) {
          | (rgba & 0xff00ff00ff00ff00) >> 8;
 }
 
+// The packed loads and stores below take a pixel's first byte (or first 16-bit channel) to be the low bits of the
+// U32 or U64 they load, as on a little-endian CPU. On a big-endian one these put the loaded value in that form and
+// back: le32/le64 for byte formats and explicitly little-endian ones, native16x4 for 16-bit channels in the CPU's own
+// order (half floats), and le16/be16 for a 16-bit channel loaded on its own.
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    SI U32 le32(U32 v) {
+        return (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);
+    }
+    SI U64 native16x4(U64 v) {
+        v = ((v & 0x0000ffff0000ffff) << 16) | ((v >> 16) & 0x0000ffff0000ffff);
+        return (v << 32) | (v >> 32);
+    }
+    SI U64 le64(U64 v) { return native16x4(swap_endian_16x4(v)); }
+    SI U32 le16(U32 v) { return (v & 0x00ff) << 8 | (v & 0xff00) >> 8; }
+    SI U32 be16(U32 v) { return v; }
+#else
+    SI U32 le32(U32 v) { return v; }
+    SI U64 native16x4(U64 v) { return v; }
+    SI U64 le64(U64 v) { return v; }
+    SI U32 le16(U32 v) { return v; }
+    SI U32 be16(U32 v) { return (v & 0x00ff) << 8 | (v & 0xff00) >> 8; }
+#endif
+
 #if defined(USING_NEON)
     SI F min_(F x, F y) { return (F)vminq_f32((float32x4_t)x, (float32x4_t)y); }
     SI F max_(F x, F y) { return (F)vmaxq_f32((float32x4_t)x, (float32x4_t)y); }
@@ -811,7 +834,7 @@ static void exec_ops(const Op* ops, const void** args,
             } break;
 
             case Op_load_8888:{
-                U32 rgba = load<U32>(src + 4*i);
+                U32 rgba = le32(load<U32>(src + 4*i));
 
                 r = cast<F>((rgba >>  0) & 0xff) * (1/255.0f);
                 g = cast<F>((rgba >>  8) & 0xff) * (1/255.0f);
@@ -822,7 +845,7 @@ static void exec_ops(const Op* ops, const void** args,
             case Op_load_8888_palette8:{
                 const uint8_t* palette = (const uint8_t*) *args++;
                 I32 ix = cast<I32>(load<U8>(src + 1*i));
-                U32 rgba = gather_32(palette, ix);
+                U32 rgba = le32(gather_32(palette, ix));
 
                 r = cast<F>((rgba >>  0) & 0xff) * (1/255.0f);
                 g = cast<F>((rgba >>  8) & 0xff) * (1/255.0f);
@@ -859,9 +882,9 @@ static void exec_ops(const Op* ops, const void** args,
                 g = cast<F>((U16)v.val[1]) * (1/65535.0f);
                 b = cast<F>((U16)v.val[2]) * (1/65535.0f);
             #else
-                r = cast<F>(load_3<U32>(rgb+0)) * (1/65535.0f);
-                g = cast<F>(load_3<U32>(rgb+1)) * (1/65535.0f);
-                b = cast<F>(load_3<U32>(rgb+2)) * (1/65535.0f);
+                r = cast<F>(le16(load_3<U32>(rgb+0))) * (1/65535.0f);
+                g = cast<F>(le16(load_3<U32>(rgb+1))) * (1/65535.0f);
+                b = cast<F>(le16(load_3<U32>(rgb+2))) * (1/65535.0f);
             #endif
             } break;
 
@@ -876,7 +899,7 @@ static void exec_ops(const Op* ops, const void** args,
                 b = cast<F>((U16)v.val[2]) * (1/65535.0f);
                 a = cast<F>((U16)v.val[3]) * (1/65535.0f);
             #else
-                U64 px = load<U64>(rgba);
+                U64 px = le64(load<U64>(rgba));
 
                 r = cast<F>((px >>  0) & 0xffff) * (1/65535.0f);
                 g = cast<F>((px >> 16) & 0xffff) * (1/65535.0f);
@@ -899,9 +922,9 @@ static void exec_ops(const Op* ops, const void** args,
                     G = load_3<U32>(rgb+1),
                     B = load_3<U32>(rgb+2);
                 // R,G,B are big-endian 16-bit, so byte swap them before converting to float.
-                r = cast<F>((R & 0x00ff)<<8 | (R & 0xff00)>>8) * (1/65535.0f);
-                g = cast<F>((G & 0x00ff)<<8 | (G & 0xff00)>>8) * (1/65535.0f);
-                b = cast<F>((B & 0x00ff)<<8 | (B & 0xff00)>>8) * (1/65535.0f);
+                r = cast<F>(be16(R)) * (1/65535.0f);
+                g = cast<F>(be16(G)) * (1/65535.0f);
+                b = cast<F>(be16(B)) * (1/65535.0f);
             #endif
             } break;
 
@@ -916,7 +939,7 @@ static void exec_ops(const Op* ops, const void** args,
                 b = cast<F>(swap_endian_16((U16)v.val[2])) * (1/65535.0f);
                 a = cast<F>(swap_endian_16((U16)v.val[3])) * (1/65535.0f);
             #else
-                U64 px = swap_endian_16x4(load<U64>(rgba));
+                U64 px = swap_endian_16x4(le64(load<U64>(rgba)));
 
                 r = cast<F>((px >>  0) & 0xffff) * (1/65535.0f);
                 g = cast<F>((px >> 16) & 0xffff) * (1/65535.0f);
@@ -955,7 +978,7 @@ static void exec_ops(const Op* ops, const void** args,
                     B = (U16)v.val[2],
                     A = (U16)v.val[3];
             #else
-                U64 px = load<U64>(rgba);
+                U64 px = native16x4(load<U64>(rgba));
                 U16 R = cast<U16>((px >>  0) & 0xffff),
                     G = cast<U16>((px >> 16) & 0xffff),
                     B = cast<U16>((px >> 32) & 0xffff),
@@ -1191,10 +1214,10 @@ static void exec_ops(const Op* ops, const void** args,
             } return;
 
             case Op_store_8888: {
-                store(dst + 4*i, cast<U32>(to_fixed(r * 255)) <<  0
-                               | cast<U32>(to_fixed(g * 255)) <<  8
-                               | cast<U32>(to_fixed(b * 255)) << 16
-                               | cast<U32>(to_fixed(a * 255)) << 24);
+                store(dst + 4*i, le32(cast<U32>(to_fixed(r * 255)) <<  0
+                                    | cast<U32>(to_fixed(g * 255)) <<  8
+                                    | cast<U32>(to_fixed(b * 255)) << 16
+                                    | cast<U32>(to_fixed(a * 255)) << 24));
             } return;
 
             case Op_store_101010x_XR: {
@@ -1225,9 +1248,9 @@ static void exec_ops(const Op* ops, const void** args,
                 }};
                 vst3_u16(rgb, v);
             #else
-                store_3(rgb+0, U16_from_F(r));
-                store_3(rgb+1, U16_from_F(g));
-                store_3(rgb+2, U16_from_F(b));
+                store_3(rgb+0, cast<U16>(le16(cast<U32>(U16_from_F(r)))));
+                store_3(rgb+1, cast<U16>(le16(cast<U32>(U16_from_F(g)))));
+                store_3(rgb+2, cast<U16>(le16(cast<U32>(U16_from_F(b)))));
             #endif
 
             } return;
@@ -1249,7 +1272,7 @@ static void exec_ops(const Op* ops, const void** args,
                        | cast<U64>(to_fixed(g * 65535)) << 16
                        | cast<U64>(to_fixed(b * 65535)) << 32
                        | cast<U64>(to_fixed(a * 65535)) << 48;
-                store(rgba, px);
+                store(rgba, le64(px));
             #endif
             } return;
 
@@ -1268,9 +1291,9 @@ static void exec_ops(const Op* ops, const void** args,
                 U32 R = to_fixed(r * 65535),
                     G = to_fixed(g * 65535),
                     B = to_fixed(b * 65535);
-                store_3(rgb+0, cast<U16>((R & 0x00ff) << 8 | (R & 0xff00) >> 8) );
-                store_3(rgb+1, cast<U16>((G & 0x00ff) << 8 | (G & 0xff00) >> 8) );
-                store_3(rgb+2, cast<U16>((B & 0x00ff) << 8 | (B & 0xff00) >> 8) );
+                store_3(rgb+0, cast<U16>(be16(R)) );
+                store_3(rgb+1, cast<U16>(be16(G)) );
+                store_3(rgb+2, cast<U16>(be16(B)) );
             #endif
 
             } return;
@@ -1292,7 +1315,7 @@ static void exec_ops(const Op* ops, const void** args,
                        | cast<U64>(to_fixed(g * 65535)) << 16
                        | cast<U64>(to_fixed(b * 65535)) << 32
                        | cast<U64>(to_fixed(a * 65535)) << 48;
-                store(rgba, swap_endian_16x4(px));
+                store(rgba, le64(swap_endian_16x4(px)));
             #endif
             } return;
 
@@ -1336,10 +1359,10 @@ static void exec_ops(const Op* ops, const void** args,
                 }};
                 vst4_u16(rgba, v);
             #else
-                store(rgba, cast<U64>(R) <<  0
-                          | cast<U64>(G) << 16
-                          | cast<U64>(B) << 32
-                          | cast<U64>(A) << 48);
+                store(rgba, native16x4(cast<U64>(R) <<  0
+                                     | cast<U64>(G) << 16
+                                     | cast<U64>(B) << 32
+                                     | cast<U64>(A) << 48));
             #endif
 
             } return;

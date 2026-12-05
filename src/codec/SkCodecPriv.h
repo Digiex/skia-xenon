@@ -13,6 +13,7 @@
 #include "include/core/SkTypes.h"
 #include "include/private/SkColorData.h"
 #include "include/private/SkEncodedInfo.h"
+#include "src/base/SkEndian.h"
 #include "src/codec/SkColorPalette.h"
 
 #include <string_view>

@@ -27,7 +27,12 @@ public:
 
     // RGBA rgba XYZW xyzw -> AAAA aaaa WWWW wwww
     Sk4px alphas() const {
+        // Alpha is each pixel's fourth byte in memory, on either endianness (SkTypes.h).
+#if defined(SK_CPU_BENDIAN)
+        static_assert(SK_A32_SHIFT == 0, "");
+#else
         static_assert(SK_A32_SHIFT == 24, "This method assumes little-endian.");
+#endif
         return Sk4px(skvx::shuffle<3,3,3,3, 7,7,7,7, 11,11,11,11, 15,15,15,15>(fV));
     }
     Sk4px inv() const { return Sk4px(skvx::byte16(255) - fV); }

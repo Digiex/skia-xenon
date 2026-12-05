@@ -36,7 +36,21 @@
 
 // If SK_R32_SHIFT is set, we'll use that to choose RGBA or BGRA.
 // If not, we'll default to RGBA everywhere except BGRA on Windows.
-#if defined(SK_R32_SHIFT)
+#if defined(SK_CPU_BENDIAN)
+    // Big-endian (xsdk): a pixel's bytes in memory are in the same order as on little-endian, so the first byte is the
+    // top of the 32-bit word. SK_R32_SHIFT, as builds set it, still means 16 for BGRA and 0 (or unset) for RGBA.
+    #if defined(SK_R32_SHIFT) && SK_R32_SHIFT == 16
+        #undef SK_R32_SHIFT
+        #define SK_R32_SHIFT 8
+        #define SK_B32_SHIFT 24
+    #else
+        #undef SK_R32_SHIFT
+        #define SK_R32_SHIFT 24
+        #define SK_B32_SHIFT 8
+    #endif
+    #define SK_G32_SHIFT 16
+    #define SK_A32_SHIFT 0
+#elif defined(SK_R32_SHIFT)
     static_assert(SK_R32_SHIFT == 0 || SK_R32_SHIFT == 16, "");
 #elif defined(SK_BUILD_FOR_WIN)
     #define SK_R32_SHIFT 16
@@ -44,14 +58,17 @@
     #define SK_R32_SHIFT 0
 #endif
 
-#if defined(SK_B32_SHIFT)
+#if defined(SK_CPU_BENDIAN)
+#elif defined(SK_B32_SHIFT)
     static_assert(SK_B32_SHIFT == (16-SK_R32_SHIFT), "");
 #else
     #define SK_B32_SHIFT (16-SK_R32_SHIFT)
 #endif
 
+#if !defined(SK_CPU_BENDIAN)
 #define SK_G32_SHIFT 8
 #define SK_A32_SHIFT 24
+#endif
 
 /**
  * SK_PMCOLOR_BYTE_ORDER can be used to query the byte order of SkPMColor at compile time.

@@ -9,6 +9,13 @@
 
 #include "src/ports/SkOSLibrary.h"
 
+#if defined(__XSDK__)
+// xsdk titles are linked whole: no dynamic libraries to load.
+void* SkLoadDynamicLibrary(const char*) { return nullptr; }
+void* SkGetProcedureAddress(void*, const char*) { return nullptr; }
+bool SkFreeDynamicLibrary(void*) { return false; }
+#else
+
 #include <dlfcn.h>
 
 void* SkLoadDynamicLibrary(const char* libraryName) {
@@ -22,5 +29,6 @@ void* SkGetProcedureAddress(void* library, const char* functionName) {
 bool SkFreeDynamicLibrary(void* library) {
     return dlclose(library) == 0;
 }
+#endif // __XSDK__
 
 #endif//!defined(SK_BUILD_FOR_WIN)

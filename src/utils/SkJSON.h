@@ -205,8 +205,9 @@ private:
     uint8_t fData8[kValueSize];
 
 #if !defined(SK_CPU_LENDIAN)
-    // The current value layout assumes LE and will take some tweaking for BE.
-    static_assert(false, "Big-endian builds are not supported at this time.");
+    // Big-endian works on 32-bit only: the tag is fData8[0] and a pointer the second word, untagged; the inline
+    // string's mask in SkJSON.cpp has its own big-endian form.
+    static_assert(sizeof(uintptr_t) == 4, "Big-endian builds are supported on 32-bit only.");
 #endif
 };
 

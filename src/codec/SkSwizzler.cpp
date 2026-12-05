@@ -535,7 +535,7 @@ static void swizzle_rgb16_to_rgba(
         void* dst, const uint8_t* src, int width, int bpp, int deltaSrc, int offset,
         const SkPMColor ctable[]) {
     auto strip16to8 = [](const uint8_t* ptr) {
-        return 0xFF000000 | (ptr[4] << 16) | (ptr[2] << 8) | ptr[0];
+        return SkPackARGB_as_RGBA(0xFF, ptr[0], ptr[2], ptr[4]);
     };
 
     src += offset;
@@ -550,7 +550,7 @@ static void swizzle_rgb16_to_bgra(
         void* dst, const uint8_t* src, int width, int bpp, int deltaSrc, int offset,
         const SkPMColor ctable[]) {
     auto strip16to8 = [](const uint8_t* ptr) {
-        return 0xFF000000 | (ptr[0] << 16) | (ptr[2] << 8) | ptr[4];
+        return SkPackARGB_as_BGRA(0xFF, ptr[0], ptr[2], ptr[4]);
     };
 
     src += offset;
@@ -580,7 +580,7 @@ static void swizzle_rgba16_to_rgba_unpremul(
         void* dst, const uint8_t* src, int width, int bpp, int deltaSrc, int offset,
         const SkPMColor ctable[]) {
     auto strip16to8 = [](const uint8_t* ptr) {
-        return (ptr[6] << 24) | (ptr[4] << 16) | (ptr[2] << 8) | ptr[0];
+        return SkPackARGB_as_RGBA(ptr[6], ptr[0], ptr[2], ptr[4]);
     };
 
     src += offset;
@@ -610,7 +610,7 @@ static void swizzle_rgba16_to_bgra_unpremul(
         void* dst, const uint8_t* src, int width, int bpp, int deltaSrc, int offset,
         const SkPMColor ctable[]) {
     auto strip16to8 = [](const uint8_t* ptr) {
-        return (ptr[6] << 24) | (ptr[0] << 16) | (ptr[2] << 8) | ptr[4];
+        return SkPackARGB_as_BGRA(ptr[6], ptr[0], ptr[2], ptr[4]);
     };
 
     src += offset;

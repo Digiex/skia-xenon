@@ -14,5 +14,10 @@
 #include "src/c/sk_types_priv.h"
 
 sk_canvas_t* sk_svgcanvas_create_with_stream(const sk_rect_t* bounds, sk_wstream_t* stream) {
+#if defined(SK_XML)
     return ToCanvas(SkSVGCanvas::Make(*AsRect(bounds), AsWStream(stream)).release());
+#else
+    // Built without XML (expat): no SVG canvas.
+    return nullptr;
+#endif
 }

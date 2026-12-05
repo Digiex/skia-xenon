@@ -141,7 +141,7 @@ static bool convert_to_alpha8(const SkImageInfo& dstInfo,       void* vdst, size
             auto src32 = (const uint32_t*) src;
             for (int y = 0; y < srcInfo.height(); y++) {
                 for (int x = 0; x < srcInfo.width(); x++) {
-                    dst[x] = src32[x] >> 24;
+                    dst[x] = (src32[x] >> SK_A32_SHIFT) & 0xFF;
                 }
                 dst = SkTAddOffset<uint8_t>(dst, dstRB);
                 src32 = SkTAddOffset<const uint32_t>(src32, srcRB);
