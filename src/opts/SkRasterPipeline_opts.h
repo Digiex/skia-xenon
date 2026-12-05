@@ -107,10 +107,12 @@ namespace SK_OPTS_NS {
     using U16 = uint16_t;
     using U8  = uint8_t ;
 
-    SI F   min(F a, F b)     { return fminf(a,b); }
+    // fminf and fmaxf, inline: on xsdk they're newlib calls (each through __fpclassifyf) in every stage. Same NaN
+    // rule: a NaN operand gives the other one.
+    SI F   min(F a, F b)     { return (a < b || b != b) ? a : b; }
     SI I32 min(I32 a, I32 b) { return a < b ? a : b; }
     SI U32 min(U32 a, U32 b) { return a < b ? a : b; }
-    SI F   max(F a, F b)     { return fmaxf(a,b); }
+    SI F   max(F a, F b)     { return (a > b || b != b) ? a : b; }
     SI I32 max(I32 a, I32 b) { return a > b ? a : b; }
     SI U32 max(U32 a, U32 b) { return a > b ? a : b; }
 
