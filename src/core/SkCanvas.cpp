@@ -16,6 +16,7 @@
 #include "include/core/SkColorType.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkImageFilter.h"
+#include "include/core/SkBlurTypes.h"
 #include "include/core/SkMaskFilter.h"
 #include "include/core/SkPath.h"
 #include "include/core/SkPathEffect.h"
@@ -1878,8 +1879,38 @@ void SkCanvas::onDrawPoints(PointMode mode, size_t count, const SkPoint pts[],
     }
 }
 
+#if defined(__XSDK__) && !defined(SK_XSDK_NO_SHADOW_MASK_BLUR)
+bool SkXsdkIsPlainBlur(const SkImageFilter*, SkScalar*);
+
+// xsdk: a solid shape drawn with nothing but a blur image filter (Avalonia's box shadows) is drawn with a mask
+// filter's blur of the same sigma: a cached nine-patch blitted where the clip allows, not a layer blurred whole.
+// Returns false, out untouched, unless paint is that and the matrix only scales (the same both ways) and translates.
+static bool xsdk_blur_as_mask_filter(const SkCanvas* canvas, const SkPaint& paint, SkPaint* out) {
+    SkScalar sigma;
+    if (!SkXsdkIsPlainBlur(paint.getImageFilter(), &sigma) || paint.getStyle() != SkPaint::kFill_Style ||
+        paint.getShader() || paint.getColorFilter() || paint.getMaskFilter() || paint.getPathEffect() ||
+        paint.asBlendMode() != SkBlendMode::kSrcOver) {
+        return false;
+    }
+    const SkMatrix m = canvas->getLocalToDeviceAs3x3();
+    if (!m.isScaleTranslate() || SkScalarAbs(m.getScaleX()) != SkScalarAbs(m.getScaleY())) {
+        return false;
+    }
+    *out = paint;
+    out->setImageFilter(nullptr);
+    out->setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, sigma));
+    return true;
+}
+#endif
+
 void SkCanvas::onDrawRect(const SkRect& r, const SkPaint& paint) {
     SkASSERT(r.isSorted());
+#if defined(__XSDK__) && !defined(SK_XSDK_NO_SHADOW_MASK_BLUR)
+    if (SkPaint masked; xsdk_blur_as_mask_filter(this, paint, &masked)) {
+        this->SkCanvas::onDrawRect(r, masked);
+        return;
+    }
+#endif
     if (this->internalQuickReject(r, paint)) {
         return;
     }
@@ -1948,6 +1979,12 @@ void SkCanvas::onDrawBehind(const SkPaint& paint) {
 
 void SkCanvas::onDrawOval(const SkRect& oval, const SkPaint& paint) {
     SkASSERT(oval.isSorted());
+#if defined(__XSDK__) && !defined(SK_XSDK_NO_SHADOW_MASK_BLUR)
+    if (SkPaint masked; xsdk_blur_as_mask_filter(this, paint, &masked)) {
+        this->SkCanvas::onDrawOval(oval, masked);
+        return;
+    }
+#endif
     if (this->internalQuickReject(oval, paint)) {
         return;
     }
@@ -1985,6 +2022,12 @@ void SkCanvas::onDrawRRect(const SkRRect& rrect, const SkPaint& paint) {
         this->SkCanvas::drawOval(bounds, paint);
         return;
     }
+#if defined(__XSDK__) && !defined(SK_XSDK_NO_SHADOW_MASK_BLUR)
+    if (SkPaint masked; xsdk_blur_as_mask_filter(this, paint, &masked)) {
+        this->SkCanvas::onDrawRRect(rrect, masked);
+        return;
+    }
+#endif
 
     if (this->internalQuickReject(bounds, paint)) {
         return;

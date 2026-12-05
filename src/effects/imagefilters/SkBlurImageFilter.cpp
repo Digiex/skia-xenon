@@ -61,6 +61,10 @@ struct SkIPoint;
     #define SK_PREFETCH(ptr)
 #endif
 
+#if defined(__XSDK__)
+bool SkXsdkIsPlainBlur(const SkImageFilter*, SkScalar*);
+#endif
+
 namespace {
 
 class SkBlurImageFilter final : public SkImageFilter_Base {
@@ -81,6 +85,9 @@ protected:
 
 private:
     friend void ::SkRegisterBlurImageFilterFlattenable();
+#if defined(__XSDK__)
+    friend bool ::SkXsdkIsPlainBlur(const SkImageFilter*, SkScalar*);
+#endif
     SK_FLATTENABLE_HOOKS(SkBlurImageFilter)
 
     skif::FilterResult onFilterImage(const skif::Context& context) const override;
@@ -1165,3 +1172,21 @@ SkRect SkBlurImageFilter::computeFastBounds(const SkRect& src) const {
     bounds.outset(SkSize(fSigma).width() * 3, SkSize(fSigma).height() * 3);
     return bounds;
 }
+
+#if defined(__XSDK__)
+// xsdk: whether filter is a blur and nothing else (no input, no legacy tiling, the same sigma both ways), and that
+// sigma. SkCanvas draws a solid shape with such a filter as a mask filter's blur.
+bool SkXsdkIsPlainBlur(const SkImageFilter* filter, SkScalar* sigma) {
+    if (!filter || filter->getFactory() != SkBlurImageFilter::CreateProc) {
+        return false;
+    }
+    auto blur = static_cast<const SkBlurImageFilter*>(filter);
+    const SkSize& size = static_cast<const SkSize&>(blur->fSigma);
+    if (blur->countInputs() != 1 || blur->getInput(0) || blur->fLegacyTileMode != SkTileMode::kDecal ||
+        size.width() != size.height() || !(size.width() > 0)) {
+        return false;
+    }
+    *sigma = size.width();
+    return true;
+}
+#endif
