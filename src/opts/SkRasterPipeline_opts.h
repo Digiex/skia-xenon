@@ -1195,38 +1195,59 @@ SI U32 mul_lanes(U32 a, uint32_t b) { return a*b; }
 // from scalars): F_(x) is x in every lane. Subtracting a zero vector keeps it free. In the scalar build they're the
 // value itself, so the same stage code builds either way.
 #if defined(JUMPER_IS_VMX)
-// Not x - F(), as upstream: VMX flushes denormals to zero (the XDK's performance counter notes), and SkSL keeps
-// integer uniforms as floats' bits, which for small integers are denormals. A brace list moves bits.
-SI constexpr F   F_(float x)      { return F{x, x, x, x}; }
-SI constexpr I32 I32_(int32_t x)  { return x + I32(); }
-SI constexpr U32 U32_(uint32_t x) { return x + U32(); }
+// A value in memory (a stage's context, a uniform) goes straight into a vector register: lvlx puts the word at its
+// address in lane 0, and vspltw copies it across. A value in a float or integer register can only reach a vector
+// register through memory, a store and then a load, and on Xenon that load stalls until the store is done (a
+// load-hit-store, tens of cycles). So these take references: once inlined, the reference is the context's own memory.
+// Constants are brace lists, from the constant pool. Not x - F() as upstream: VMX flushes denormals to zero, and SkSL
+// keeps integer uniforms as floats' bits, which for small integers are denormals.
+// vspltw by hand: GCC turns vec_splat into a lane extract and a duplicate, both through the stack.
+SI VF splat_lane0(VF v) {
+    VF r;
+    __asm__("vspltw %0,%1,0" : "=v"(r) : "v"(v));
+    return r;
+}
+SI F F_(const float& x) {
+    if (__builtin_constant_p(x)) { return F{x, x, x, x}; }
+    return (F)splat_lane0(vec_lvlx(0, &x));
+}
+SI I32 I32_(const int32_t& x) {
+    if (__builtin_constant_p(x)) { return I32{x, x, x, x}; }
+    return (I32)splat_lane0((VF)vec_lvlx(0, (const signed int*)&x));
+}
+SI U32 U32_(const uint32_t& x) {
+    if (__builtin_constant_p(x)) { return U32{x, x, x, x}; }
+    return (U32)splat_lane0((VF)vec_lvlx(0, (const unsigned int*)&x));
+}
+static constexpr F F0 = {0.0f, 0.0f, 0.0f, 0.0f},
+                   F1 = {1.0f, 1.0f, 1.0f, 1.0f};
 #else
 SI constexpr F   F_(float x)      { return x; }
 SI constexpr I32 I32_(int32_t x)  { return x; }
 SI constexpr U32 U32_(uint32_t x) { return x; }
+static constexpr F F0 = 0.0f,
+                   F1 = 1.0f;
 #endif
-static constexpr F F0 = F_(0.0f),
-                   F1 = F_(1.0f);
 
 #if defined(JUMPER_IS_VMX)
-    SI F min(F a, float b) { return min(a, F_(b)); }
-    SI F min(float a, F b) { return min(F_(a), b); }
-    SI F max(F a, float b) { return max(a, F_(b)); }
-    SI F max(float a, F b) { return max(F_(a), b); }
+    SI F min(F a, const float& b) { return min(a, F_(b)); }
+    SI F min(const float& a, F b) { return min(F_(a), b); }
+    SI F max(F a, const float& b) { return max(a, F_(b)); }
+    SI F max(const float& a, F b) { return max(F_(a), b); }
 
-    SI F mad(F f, F m, float a) { return mad(f, m, F_(a)); }
-    SI F mad(F f, float m, F a) { return mad(f, F_(m), a); }
-    SI F mad(F f, float m, float a) { return mad(f, F_(m), F_(a)); }
-    SI F mad(float f, F m, F a) { return mad(F_(f), m, a); }
-    SI F mad(float f, F m, float a) { return mad(F_(f), m, F_(a)); }
-    SI F mad(float f, float m, F a) { return mad(F_(f), F_(m), a); }
+    SI F mad(F f, F m, const float& a) { return mad(f, m, F_(a)); }
+    SI F mad(F f, const float& m, F a) { return mad(f, F_(m), a); }
+    SI F mad(F f, const float& m, const float& a) { return mad(f, F_(m), F_(a)); }
+    SI F mad(const float& f, F m, F a) { return mad(F_(f), m, a); }
+    SI F mad(const float& f, F m, const float& a) { return mad(F_(f), m, F_(a)); }
+    SI F mad(const float& f, const float& m, F a) { return mad(F_(f), F_(m), a); }
 
-    SI F if_then_else(I32 c, F     t, float e) { return if_then_else(c,    t , F_(e)); }
-    SI F if_then_else(I32 c, float t, F     e) { return if_then_else(c, F_(t),    e ); }
-    SI F if_then_else(I32 c, float t, float e) { return if_then_else(c, F_(t), F_(e)); }
+    SI F if_then_else(I32 c, F     t, const float& e) { return if_then_else(c,    t , F_(e)); }
+    SI F if_then_else(I32 c, const float& t, F     e) { return if_then_else(c, F_(t),    e ); }
+    SI F if_then_else(I32 c, const float& t, const float& e) { return if_then_else(c, F_(t), F_(e)); }
 
-    SI F div_(float a, F b) { return div_(F_(a), b); }
-    SI F div_(F a, float b) { return div_(a, F_(b)); }
+    SI F div_(const float& a, F b) { return div_(F_(a), b); }
+    SI F div_(F a, const float& b) { return div_(a, F_(b)); }
 #else
 // Division of float lanes; the VMX backend has its own (VMX has no vector divide).
 SI F div_(F a, F b) { return a / b; }
@@ -1309,7 +1330,7 @@ SI F approx_powf(F x, F y) {
                                          , approx_pow2(approx_log2(x) * y));
 }
 #if defined(JUMPER_IS_VMX)
-SI F approx_powf(F x, float y) { return approx_powf(x, F_(y)); }
+SI F approx_powf(F x, const float& y) { return approx_powf(x, F_(y)); }
 #endif
 
 SI F from_half(U16 h) {
@@ -1765,7 +1786,7 @@ SI F clamp(F v, F limit) {
 }
 
 // clamp to (0,limit).
-SI F clamp_ex(F v, float limit) {
+SI F clamp_ex(F v, const float& limit) {
     const F inclusiveZ = F_(std::numeric_limits<float>::min()),
             inclusiveL = sk_bit_cast<F>( sk_bit_cast<U32>(F_(limit)) - 1 );
     return min(max(inclusiveZ, v), inclusiveL);
@@ -1939,7 +1960,7 @@ SI U32 ix_and_ptr(T** ptr, const SkRasterPipeline_GatherCtx* ctx, F x, F y) {
 // [0,1] float may be out of [0,1] range.  Unorms cannot represent that, so we must clamp.
 //
 // You can adjust the expected input to [0,bias] by tweaking that parameter.
-SI U32 to_unorm(F v, float scale, float bias = 1.0f) {
+SI U32 to_unorm(F v, const float& scale, const float& bias = 1.0f) {
     // Any time we use round() we probably want to use to_unorm().
     return round(min(max(0.0f, v), bias), F_(scale));
 }
