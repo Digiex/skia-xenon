@@ -53,7 +53,10 @@ struct Ctx {
 
 using NoCtx = const void*;
 
-#if !defined(__clang__)
+#if !defined(__clang__) && defined(__ALTIVEC__)
+    // xsdk: GCC with AltiVec on, which build_skia.sh turns on for this file only.
+    #define JUMPER_IS_VMX
+#elif !defined(__clang__)
     #define JUMPER_IS_SCALAR
 #elif defined(SK_ARM_HAS_NEON)
     #define JUMPER_IS_NEON
@@ -87,6 +90,14 @@ using NoCtx = const void*;
     #include <math.h>
 #elif defined(JUMPER_IS_NEON)
     #include <arm_neon.h>
+#elif defined(JUMPER_IS_VMX)
+    #include <altivec.h>
+    // altivec.h's context-sensitive keywords; it allows undefining them for C++.
+    #undef vector
+    #undef pixel
+    #undef bool
+    // Clang's __builtin_assume, as GCC (13 on) spells it.
+    #define __builtin_assume(cond) __attribute__((assume(cond)))
 #else
     #include <immintrin.h>
 #endif
@@ -262,7 +273,7 @@ namespace SK_OPTS_NS {
 
     template <typename T>
     SI V<T> gather(const T* p, U32 ix) {
-        return {p[ix[0]], p[ix[1]], p[ix[2]], p[ix[3]]};
+        V<T> v; v[0] = p[ix[0]]; v[1] = p[ix[1]]; v[2] = p[ix[2]]; v[3] = p[ix[3]]; return v;
     }
     template <typename V, typename S>
     SI void scatter_masked(V src, S* dst, U32 ix, I32 mask) {
@@ -825,7 +836,7 @@ template <typename T> using V = T __attribute__((ext_vector_type(4)));
 
     template <typename T>
     SI V<T> gather(const T* p, U32 ix) {
-        return {p[ix[0]], p[ix[1]], p[ix[2]], p[ix[3]]};
+        V<T> v; v[0] = p[ix[0]]; v[1] = p[ix[1]]; v[2] = p[ix[2]]; v[3] = p[ix[3]]; return v;
     }
     template <typename V, typename S>
     SI void scatter_masked(V src, S* dst, U32 ix, I32 mask) {
@@ -1014,6 +1025,211 @@ template <typename T> using V = T __attribute__((ext_vector_type(4)));
             _mm_storeu_ps(ptr +12, a);
         }
     }
+#elif defined(JUMPER_IS_VMX)
+    // xsdk: Xenon's VMX128, through GCC's generic vectors (the other backends use Clang's ext_vector_type, which GCC
+    // doesn't have) and AltiVec's intrinsics. VMX128 dropped AltiVec's integer vector multiplies (vmule*, vmulo*,
+    // vmladduhm, vmsum*, vmhadd*) and sums (vsum*): see the XDK's "Listing of Dropped VMX Instructions". GCC emits
+    // them for any multiply of U32, I32 or U16 vectors, so nothing here may multiply integer lanes; build_skia.sh
+    // fails the build if the object holds one. It has no vector divide or square root either.
+    template <typename T> struct Vec4 { typedef T type __attribute__((vector_size(4*sizeof(T)))); };
+    template <typename T> using V = typename Vec4<T>::type;
+    using F   = V<float   >;
+    using I32 = V< int32_t>;
+    using U64 = V<uint64_t>;
+    using U32 = V<uint32_t>;
+    using U16 = V<uint16_t>;
+    using U8  = V<uint8_t >;
+
+    using VF   = __vector float;
+    using VI   = __vector signed int;
+    using VU   = __vector unsigned int;
+    using VB   = __vector __bool int;
+    using VU8  = __vector unsigned char;
+
+    SI F if_then_else(I32 c, F t, F e) { return (F)vec_sel((VF)e, (VF)t, (VB)c); }
+
+    SI F   min(F a, F b)     { return (F)  vec_min((VF)a, (VF)b); }
+    SI I32 min(I32 a, I32 b) { return (I32)vec_min((VI)a, (VI)b); }
+    SI U32 min(U32 a, U32 b) { return (U32)vec_min((VU)a, (VU)b); }
+    SI F   max(F a, F b)     { return (F)  vec_max((VF)a, (VF)b); }
+    SI I32 max(I32 a, I32 b) { return (I32)vec_max((VI)a, (VI)b); }
+    SI U32 max(U32 a, U32 b) { return (U32)vec_max((VU)a, (VU)b); }
+
+    SI F   mad(F f, F m, F a)  { return (F)vec_madd((VF)f, (VF)m, (VF)a); }
+    SI F   abs_(F v)           { return (F)vec_abs((VF)v); }
+    SI I32 abs_(I32 v)         { return max(v, -v); }
+    // vrefp and vrsqrtefp are 12-bit estimates, like SSE's; one Newton-Raphson step gives about 24 bits.
+    SI F   rcp_fast(F v)       { return (F)vec_re((VF)v); }
+    SI F   rcp_precise (F v)   { F e = rcp_fast(v); return mad(e, 1.0f - v*e, e); }
+    // a / b. GCC splits a vector divide into four scalar fdivs through memory (a load-hit-store each way on Xenon),
+    // so: the estimate refined twice, then the quotient corrected once, within an ulp or so of IEEE's. A zero or
+    // infinite b makes the refinement NaN (0 * inf), so there the quotient is a times the estimate, which is then
+    // exact: a/0 = a*inf, a/inf = a*0, NaNs included. (VMX reads a denormal b as 0.)
+    SI F div_(F a, F b) {
+        // vmaddfp only: a product plus -0 is the product, its zero's sign kept.
+        VF bv = (VF)b, e = vec_re(bv), one = vec_ctf(vec_splat_u32(1), 0),
+           nz = (VF)vec_splats(0x80000000u), zero = (VF)vec_splat_u32(0);
+        e = vec_madd(e, vec_nmsub(bv, e, one), e);
+        e = vec_madd(e, vec_nmsub(bv, e, one), e);
+        VF q = vec_madd((VF)a, e, nz);
+        q = vec_madd(e, vec_nmsub(bv, q, (VF)a), q);
+        VB special = vec_or(vec_cmpeq(bv, zero),
+                            vec_cmpeq(vec_abs(bv), (VF)vec_splats(0x7f800000u)));
+        return (F)vec_sel(q, vec_madd((VF)a, vec_re(bv), nz), special);
+    }
+    SI F   rsqrt (F v)         { return (F)vec_rsqrte((VF)v); }
+    SI F   sqrt_(F v) {
+        // v * rsqrt(v), the estimate refined twice; rsqrt(0) is infinite, so 0 is taken apart.
+        F e = rsqrt(v);
+        e = mad(e, 0.5f - 0.5f*v*e*e, e);
+        e = mad(e, 0.5f - 0.5f*v*e*e, e);
+        return if_then_else(v == 0.0f, v, v*e);
+    }
+
+    // Round to nearest even, as SSE's cvtps does; negatives saturate to 0 (they're clamped before this anyway).
+    SI U32 round(F v)          { return (U32)vec_ctu(vec_round((VF)v), 0); }
+    SI U32 round(F v, F scale) { return round(v*scale); }
+
+    SI U16 pack(U32 v)       { return __builtin_convertvector(v, U16); }
+    SI U8  pack(U16 v)       { return __builtin_convertvector(v,  U8); }
+
+    SI bool any(I32 c) { return vec_any_ne((VI)c, (VI)vec_splat_s32(0)); }
+    SI bool all(I32 c) { return vec_all_ne((VI)c, (VI)vec_splat_s32(0)); }
+
+    SI F floor_(F v) { return (F)vec_floor((VF)v); }
+    SI F ceil_(F v)  { return (F)vec_ceil((VF)v); }
+
+    // A whole vector from an address of any alignment: lvlx takes the bytes up to the next 16, lvrx the rest.
+    template <typename T>
+    SI T load_unaligned_vmx(const void* src) {
+        static_assert(sizeof(T) == 16);
+        auto p = (const unsigned char*)src;
+        return (T)vec_or(vec_lvlx(0, p), vec_lvrx(16, p));
+    }
+    template <typename T>
+    SI void store_unaligned_vmx(void* dst, T v) {
+        static_assert(sizeof(T) == 16);
+        auto p = (unsigned char*)dst;
+        vec_stvlx((VU8)v, 0, p);
+        vec_stvrx((VU8)v, 16, p);
+    }
+
+    template <typename T>
+    SI V<T> gather(const T* p, U32 ix) {
+        V<T> v; v[0] = p[ix[0]]; v[1] = p[ix[1]]; v[2] = p[ix[2]]; v[3] = p[ix[3]]; return v;
+    }
+    template <typename V, typename S>
+    SI void scatter_masked(V src, S* dst, U32 ix, I32 mask) {
+        V before = gather(dst, ix);
+        V after = if_then_else(mask, src, before);
+        dst[ix[0]] = after[0];
+        dst[ix[1]] = after[1];
+        dst[ix[2]] = after[2];
+        dst[ix[3]] = after[3];
+    }
+
+    // The interleaved 16-bit and float formats, lane by lane: they're off Avalonia's 8888 path.
+    SI void load2(const uint16_t* ptr, size_t tail, U16* r, U16* g) {
+        U16 R{}, G{};
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) { R[i] = ptr[2*i+0]; G[i] = ptr[2*i+1]; }
+        *r = R; *g = G;
+    }
+    SI void store2(uint16_t* ptr, size_t tail, U16 r, U16 g) {
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) { ptr[2*i+0] = r[i]; ptr[2*i+1] = g[i]; }
+    }
+    SI void load3(const uint16_t* ptr, size_t tail, U16* r, U16* g, U16* b) {
+        U16 R{}, G{}, B{};
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) { R[i] = ptr[3*i+0]; G[i] = ptr[3*i+1]; B[i] = ptr[3*i+2]; }
+        *r = R; *g = G; *b = B;
+    }
+    SI void load4(const uint16_t* ptr, size_t tail, U16* r, U16* g, U16* b, U16* a) {
+        U16 R{}, G{}, B{}, A{};
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) {
+            R[i] = ptr[4*i+0]; G[i] = ptr[4*i+1]; B[i] = ptr[4*i+2]; A[i] = ptr[4*i+3];
+        }
+        *r = R; *g = G; *b = B; *a = A;
+    }
+    SI void store4(uint16_t* ptr, size_t tail, U16 r, U16 g, U16 b, U16 a) {
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) {
+            ptr[4*i+0] = r[i]; ptr[4*i+1] = g[i]; ptr[4*i+2] = b[i]; ptr[4*i+3] = a[i];
+        }
+    }
+    SI void load2(const float* ptr, size_t tail, F* r, F* g) {
+        F R{}, G{};
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) { R[i] = ptr[2*i+0]; G[i] = ptr[2*i+1]; }
+        *r = R; *g = G;
+    }
+    SI void store2(float* ptr, size_t tail, F r, F g) {
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) { ptr[2*i+0] = r[i]; ptr[2*i+1] = g[i]; }
+    }
+    SI void load4(const float* ptr, size_t tail, F* r, F* g, F* b, F* a) {
+        F R{}, G{}, B{}, A{};
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) {
+            R[i] = ptr[4*i+0]; G[i] = ptr[4*i+1]; B[i] = ptr[4*i+2]; A[i] = ptr[4*i+3];
+        }
+        *r = R; *g = G; *b = B; *a = A;
+    }
+    SI void store4(float* ptr, size_t tail, F r, F g, F b, F a) {
+        size_t n = tail ? tail : 4;
+        for (size_t i = 0; i < n; i++) {
+            ptr[4*i+0] = r[i]; ptr[4*i+1] = g[i]; ptr[4*i+2] = b[i]; ptr[4*i+3] = a[i];
+        }
+    }
+#endif
+
+#if defined(JUMPER_IS_VMX)
+SI U32 mul_lanes(U32 a, uint32_t b) { return U32{a[0]*b, a[1]*b, a[2]*b, a[3]*b}; }
+#else
+SI U32 mul_lanes(U32 a, uint32_t b) { return a*b; }
+#endif
+
+// xsdk: splats, as upstream Skia spells them for GCC (whose vectors, unlike Clang's ext_vector_type, don't convert
+// from scalars): F_(x) is x in every lane. Subtracting a zero vector keeps it free. In the scalar build they're the
+// value itself, so the same stage code builds either way.
+#if defined(JUMPER_IS_VMX)
+// Not x - F(), as upstream: VMX flushes denormals to zero (the XDK's performance counter notes), and SkSL keeps
+// integer uniforms as floats' bits, which for small integers are denormals. A brace list moves bits.
+SI constexpr F   F_(float x)      { return F{x, x, x, x}; }
+SI constexpr I32 I32_(int32_t x)  { return x + I32(); }
+SI constexpr U32 U32_(uint32_t x) { return x + U32(); }
+#else
+SI constexpr F   F_(float x)      { return x; }
+SI constexpr I32 I32_(int32_t x)  { return x; }
+SI constexpr U32 U32_(uint32_t x) { return x; }
+#endif
+static constexpr F F0 = F_(0.0f),
+                   F1 = F_(1.0f);
+
+#if defined(JUMPER_IS_VMX)
+    SI F min(F a, float b) { return min(a, F_(b)); }
+    SI F min(float a, F b) { return min(F_(a), b); }
+    SI F max(F a, float b) { return max(a, F_(b)); }
+    SI F max(float a, F b) { return max(F_(a), b); }
+
+    SI F mad(F f, F m, float a) { return mad(f, m, F_(a)); }
+    SI F mad(F f, float m, F a) { return mad(f, F_(m), a); }
+    SI F mad(F f, float m, float a) { return mad(f, F_(m), F_(a)); }
+    SI F mad(float f, F m, F a) { return mad(F_(f), m, a); }
+    SI F mad(float f, F m, float a) { return mad(F_(f), m, F_(a)); }
+    SI F mad(float f, float m, F a) { return mad(F_(f), F_(m), a); }
+
+    SI F if_then_else(I32 c, F     t, float e) { return if_then_else(c,    t , F_(e)); }
+    SI F if_then_else(I32 c, float t, F     e) { return if_then_else(c, F_(t),    e ); }
+    SI F if_then_else(I32 c, float t, float e) { return if_then_else(c, F_(t), F_(e)); }
+
+    SI F div_(float a, F b) { return div_(F_(a), b); }
+    SI F div_(F a, float b) { return div_(a, F_(b)); }
+#else
+// Division of float lanes; the VMX backend has its own (VMX has no vector divide).
+SI F div_(F a, F b) { return a / b; }
 #endif
 
 // We need to be a careful with casts.
@@ -1062,7 +1278,7 @@ SI F approx_log2(F x) {
     return e
          - 124.225514990f
          -   1.498030302f * m
-         -   1.725879990f / (0.3520887068f + m);
+         -   div_(1.725879990f, 0.3520887068f + m);
 }
 
 SI F approx_log(F x) {
@@ -1076,9 +1292,9 @@ SI F approx_pow2(F x) {
     F f = fract(x);
     F approx = x + 121.274057500f;
       approx -= f * 1.490129070f;
-      approx += 27.728023300f / (4.84252568f - f);
+      approx += div_(27.728023300f, 4.84252568f - f);
       approx *= 1.0f * (1<<23);
-      approx  = min(max(approx, F(0)), kInfinityBits);  // guard against underflow/overflow
+      approx  = min(max(approx, F0), kInfinityBits);  // guard against underflow/overflow
 
     return sk_bit_cast<F>(round(approx));
 }
@@ -1092,6 +1308,9 @@ SI F approx_powf(F x, F y) {
     return if_then_else((x == 0)|(x == 1), x
                                          , approx_pow2(approx_log2(x) * y));
 }
+#if defined(JUMPER_IS_VMX)
+SI F approx_powf(F x, float y) { return approx_powf(x, F_(y)); }
+#endif
 
 SI F from_half(U16 h) {
 #if defined(JUMPER_IS_NEON) && defined(SK_CPU_ARM64) \
@@ -1109,7 +1328,7 @@ SI F from_half(U16 h) {
 
     // Convert to 1-8-23 float with 127 bias, flushing denorm halfs (including zero) to zero.
     auto denorm = (I32)em < 0x0400;      // I32 comparison is often quicker, and always safe here.
-    return if_then_else(denorm, F(0)
+    return if_then_else(denorm, F0
                               , sk_bit_cast<F>( (s<<16) + (em<<13) + ((127-15)<<23) ));
 #endif
 }
@@ -1130,7 +1349,7 @@ SI U16 to_half(F f) {
 
     // Convert to 1-5-10 half with 15 bias, flushing denorm halfs (including zero) to zero.
     auto denorm = (I32)em < 0x38800000;  // I32 comparison is often quicker, and always safe here.
-    return pack(if_then_else(denorm, U32(0)
+    return pack(if_then_else(denorm, U32_(0)
                                    , (s>>16) + (em>>13) - ((127-15)<<10)));
 #endif
 }
@@ -1155,8 +1374,9 @@ static constexpr size_t N = sizeof(F) / sizeof(float);
     // instead of {b,a} on the stack.  Narrow stages work best for __vectorcall.
     #define ABI __vectorcall
     #define JUMPER_NARROW_STAGES 1
-#elif defined(__x86_64__) || defined(SK_CPU_ARM64)
+#elif defined(__x86_64__) || defined(SK_CPU_ARM64) || defined(JUMPER_IS_VMX)
     // These platforms are ideal for wider stages, and their default ABI is ideal.
+    // (xsdk: PowerPC's AltiVec ABI passes the eight colour vectors in v2-v9.)
     #define ABI
     #define JUMPER_NARROW_STAGES 0
 #else
@@ -1198,20 +1418,27 @@ static void start_pipeline(size_t dx, size_t dy,
     #else
         dx = x0;
         while (dx + N <= xlimit) {
-            start(0,program,dx,dy,base,    0,0,0,0, 0,0,0,0);
+            start(0,program,dx,dy,base,    F0,F0,F0,F0, F0,F0,F0,F0);
             dx += N;
         }
         if (size_t tail = xlimit - dx) {
-            start(tail,program,dx,dy,base, 0,0,0,0, 0,0,0,0);
+            start(tail,program,dx,dy,base, F0,F0,F0,F0, F0,F0,F0,F0);
         }
     #endif
     }
 }
 
-#if SK_HAS_MUSTTAIL
+#if !defined(__clang__) && __GNUC__ >= 15
+    // xsdk: GCC never chooses these tail calls by itself under -mcall-xsdk (it counts the ABI's 64-byte register
+    // parameter area against them), so every stage, not only the SkSL ones, asks for one.
+    #define JUMPER_MUSTTAIL [[gnu::musttail]]
+    #define JUMPER_STAGE_MUSTTAIL [[gnu::musttail]]
+#elif SK_HAS_MUSTTAIL
     #define JUMPER_MUSTTAIL [[clang::musttail]]
+    #define JUMPER_STAGE_MUSTTAIL
 #else
     #define JUMPER_MUSTTAIL
+    #define JUMPER_STAGE_MUSTTAIL
 #endif
 
 #if JUMPER_NARROW_STAGES
@@ -1246,7 +1473,7 @@ static void start_pipeline(size_t dx, size_t dy,
 // A typical stage returns void, always increments the program counter by 1, and lets the optimizer
 // decide whether or not tail-calling is appropriate.
 #define STAGE(name, arg) \
-    DECLARE_STAGE(name, arg, void, ++program, /*no offset*/, /*no musttail*/)
+    DECLARE_STAGE(name, arg, void, ++program, /*no offset*/, JUMPER_STAGE_MUSTTAIL)
 
 // A tail stage returns void, always increments the program counter by 1, and uses tail-calling.
 // Tail-calling is necessary in SkSL-generated programs, which can be thousands of ops long, and
@@ -1396,6 +1623,11 @@ SI V load(const T* src, size_t tail) {
         return v;
     }
 #endif
+#if defined(JUMPER_IS_VMX)
+    if constexpr (sizeof(V) == 16) {
+        return load_unaligned_vmx<V>(src);
+    }
+#endif
     return sk_unaligned_load<V>(src);
 }
 
@@ -1413,6 +1645,12 @@ SI void store(T* dst, V v, size_t tail) {
             case 2: memcpy(dst, &v, 2*sizeof(T)); break;
             case 1: memcpy(dst, &v, 1*sizeof(T)); break;
         }
+        return;
+    }
+#endif
+#if defined(JUMPER_IS_VMX)
+    if constexpr (sizeof(V) == 16) {
+        store_unaligned_vmx(dst, v);
         return;
     }
 #endif
@@ -1441,12 +1679,24 @@ SI void from_4444(U16 _4444, F* r, F* g, F* b, F* a) {
 // A pixel's channels are in memory in the same order on either endianness: on big-endian, a word loaded from bytes
 // gets them the other way round, so the loads and stores of byte channels swap bytes, and of 16-bit channels swap the
 // channels (each one a native uint16_t, as store4 writes them).
-#if defined(SK_CPU_BENDIAN)
+#if defined(SK_CPU_BENDIAN) && defined(JUMPER_IS_VMX)
+SI U32 memory_order_8888(U32 v) {
+    return (U32)vec_perm((VU8)v, (VU8)v, (VU8){3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12});
+}
+#elif defined(SK_CPU_BENDIAN)
 SI U32 memory_order_8888(U32 v) {
     return (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24);
 }
+#endif
+#if defined(SK_CPU_BENDIAN)
 SI U16 memory_order_88(U16 v) { return (U16)((v >> 8) | (v << 8)); }
+#if defined(JUMPER_IS_VMX)
+SI U32 memory_order_1616(U32 v) {
+    return (U32)vec_perm((VU8)v, (VU8)v, (VU8){2,3,0,1, 6,7,4,5, 10,11,8,9, 14,15,12,13});
+}
+#else
 SI U32 memory_order_1616(U32 v) { return (v >> 16) | (v << 16); }
+#endif
 SI U64 memory_order_16161616(U64 v) {
     return (v >> 48) | ((v >> 16) & 0xffff0000) | ((v << 16) & 0xffff00000000) | (v << 48);
 }
@@ -1515,9 +1765,9 @@ SI F clamp(F v, F limit) {
 }
 
 // clamp to (0,limit).
-SI F clamp_ex(F v, F limit) {
-    const F inclusiveZ = std::numeric_limits<float>::min(),
-            inclusiveL = sk_bit_cast<F>( sk_bit_cast<U32>(limit) - 1 );
+SI F clamp_ex(F v, float limit) {
+    const F inclusiveZ = F_(std::numeric_limits<float>::min()),
+            inclusiveL = sk_bit_cast<F>( sk_bit_cast<U32>(F_(limit)) - 1 );
     return min(max(inclusiveZ, v), inclusiveL);
 }
 
@@ -1590,7 +1840,7 @@ SI F tan_(F x) {
     const float c0 = 1.0f;
     F x2 = x * x;
     x *= mad(x2, mad(x2, mad(x2, mad(x2, c4, c3), c2), c1), c0);
-    x = if_then_else(use_quotient, (1+x)/(1-x), x);
+    x = if_then_else(use_quotient, div_(1+x, 1-x), x);
     x = if_then_else(neg, -x, x);
     return x;
 }
@@ -1618,7 +1868,7 @@ SI F atan_(F x) {
     I32 neg = (x < 0.0f);
     x = if_then_else(neg, -x, x);
     I32 flip = (x > 1.0f);
-    x = if_then_else(flip, 1/x, x);
+    x = if_then_else(flip, div_(1.0f, x), x);
     x = approx_atan_unit(x);
     x = if_then_else(flip, SK_FloatPI/2 - x, x);
     x = if_then_else(neg, -x, x);
@@ -1653,7 +1903,7 @@ SI F atan2_(F y0, F x0) {
     I32 flip = (abs_(y0) > abs_(x0));
     F   y = if_then_else(flip, x0, y0);
     F   x = if_then_else(flip, y0, x0);
-    F   arg = y/x;
+    F   arg = div_(y, x);
 
     I32 neg = (arg < 0.0f);
     arg = if_then_else(neg, -arg, arg);
@@ -1679,7 +1929,7 @@ SI U32 ix_and_ptr(T** ptr, const SkRasterPipeline_GatherCtx* ctx, F x, F y) {
     x = sk_bit_cast<F>(sk_bit_cast<U32>(x) - (uint32_t)ctx->roundDownAtInteger);
     y = sk_bit_cast<F>(sk_bit_cast<U32>(y) - (uint32_t)ctx->roundDownAtInteger);
     *ptr = (const T*)ctx->pixels;
-    return trunc_(y)*ctx->stride + trunc_(x);
+    return mul_lanes(trunc_(y), ctx->stride) + trunc_(x);
 }
 
 // We often have a nominally [0,1] float value we need to scale and convert to an integer,
@@ -1689,9 +1939,9 @@ SI U32 ix_and_ptr(T** ptr, const SkRasterPipeline_GatherCtx* ctx, F x, F y) {
 // [0,1] float may be out of [0,1] range.  Unorms cannot represent that, so we must clamp.
 //
 // You can adjust the expected input to [0,bias] by tweaking that parameter.
-SI U32 to_unorm(F v, F scale, F bias = 1.0f) {
+SI U32 to_unorm(F v, float scale, float bias = 1.0f) {
     // Any time we use round() we probably want to use to_unorm().
-    return round(min(max(0.0f, v), bias), scale);
+    return round(min(max(0.0f, v), bias), F_(scale));
 }
 
 SI I32 cond_to_mask(I32 cond) {
@@ -1713,11 +1963,10 @@ SI T select_lane(T data, int lane) {
     return data;
 }
 #else
-// In SIMD mode, `data` contains a vector of lanes.
-template <typename T>
-SI T select_lane(V<T> data, int lane) {
-    return data[lane];
-}
+// In SIMD mode, `data` contains a vector of lanes. (xsdk: overloads, as upstream has them: GCC can't deduce T
+// through V<T>.)
+SI uint32_t select_lane(U32 data, int lane) { return data[lane]; }
+SI  int32_t select_lane(I32 data, int lane) { return data[lane]; }
 #endif
 
 // Now finally, normal Stages!
@@ -1730,17 +1979,17 @@ STAGE(seed_shader, NoCtx) {
     // It's important for speed to explicitly cast(dx) and cast(dy),
     // which has the effect of splatting them to vectors before converting to floats.
     // On Intel this breaks a data dependency on previous loop iterations' registers.
-    r = cast(dx) + sk_unaligned_load<F>(iota);
-    g = cast(dy) + 0.5f;
-    b = 1.0f;  // This is w=1 for matrix multiplies by the device coords.
-    a = 0;
+    r = cast(U32_(dx)) + sk_unaligned_load<F>(iota);
+    g = cast(U32_(dy)) + 0.5f;
+    b = F1;  // This is w=1 for matrix multiplies by the device coords.
+    a = F0;
 }
 
 STAGE(dither, const float* rate) {
     // Get [(dx,dy), (dx+1,dy), (dx+2,dy), ...] loaded up in integer vectors.
     uint32_t iota[] = {0,1,2,3,4,5,6,7};
     U32 X = dx + sk_unaligned_load<U32>(iota),
-        Y = dy;
+        Y = U32_(dy);
 
     // We're doing 8x8 ordered dithering, see https://en.wikipedia.org/wiki/Ordered_dithering.
     // In this case n=8 and we're using the matrix that looks like 1/64 x [ 0 48 12 60 ... ].
@@ -1770,33 +2019,33 @@ STAGE(dither, const float* rate) {
 
 // load 4 floats from memory, and splat them into r,g,b,a
 STAGE(uniform_color, const SkRasterPipeline_UniformColorCtx* c) {
-    r = c->r;
-    g = c->g;
-    b = c->b;
-    a = c->a;
+    r = F_(c->r);
+    g = F_(c->g);
+    b = F_(c->b);
+    a = F_(c->a);
 }
 STAGE(unbounded_uniform_color, const SkRasterPipeline_UniformColorCtx* c) {
-    r = c->r;
-    g = c->g;
-    b = c->b;
-    a = c->a;
+    r = F_(c->r);
+    g = F_(c->g);
+    b = F_(c->b);
+    a = F_(c->a);
 }
 // load 4 floats from memory, and splat them into dr,dg,db,da
 STAGE(uniform_color_dst, const SkRasterPipeline_UniformColorCtx* c) {
-    dr = c->r;
-    dg = c->g;
-    db = c->b;
-    da = c->a;
+    dr = F_(c->r);
+    dg = F_(c->g);
+    db = F_(c->b);
+    da = F_(c->a);
 }
 
 // splats opaque-black into r,g,b,a
 STAGE(black_color, NoCtx) {
-    r = g = b = 0.0f;
-    a = 1.0f;
+    r = g = b = F0;
+    a = F1;
 }
 
 STAGE(white_color, NoCtx) {
-    r = g = b = a = 1.0f;
+    r = g = b = a = F1;
 }
 
 // load registers r,g,b,a from context (mirrors store_src)
@@ -1860,7 +2109,7 @@ SI F inv(F x) { return 1.0f - x; }
 SI F two(F x) { return x + x; }
 
 
-BLEND_MODE(clear)    { return 0; }
+BLEND_MODE(clear)    { return F0; }
 BLEND_MODE(srcatop)  { return s*da + d*inv(sa); }
 BLEND_MODE(dstatop)  { return d*sa + s*inv(da); }
 BLEND_MODE(srcin)    { return s * da; }
@@ -1913,7 +2162,7 @@ BLEND_MODE(overlay) {
 }
 
 BLEND_MODE(softlight) {
-    F m  = if_then_else(da > 0, d / da, 0),
+    F m  = if_then_else(da > 0, div_(d, da), 0),
       s2 = two(s),
       m4 = two(two(m));
 
@@ -1947,7 +2196,7 @@ SI void set_sat(F* r, F* g, F* b, F s) {
 
     // Map min channel to 0, max channel to s, and scale the middle proportionally.
     auto scale = [=](F c) {
-        return if_then_else(sat == 0, 0, (c - mn) * s / sat);
+        return if_then_else(sat == 0, 0, div_((c - mn) * s, sat));
     };
     *r = scale(*r);
     *g = scale(*g);
@@ -1965,8 +2214,8 @@ SI void clip_color(F* r, F* g, F* b, F a) {
       l  = lum(*r, *g, *b);
 
     auto clip = [=](F c) {
-        c = if_then_else(mn < 0 && l != mn, l + (c - l) * (    l) / (l - mn), c);
-        c = if_then_else(mx > a && l != mx, l + (c - l) * (a - l) / (mx - l), c);
+        c = if_then_else(mn < 0 && l != mn, l + div_((c - l) * (    l), l - mn), c);
+        c = if_then_else(mx > a && l != mx, l + div_((c - l) * (a - l), mx - l), c);
         c = max(c, 0.0f);  // Sometimes without this we may dip just a little negative.
         return c;
     };
@@ -2072,15 +2321,15 @@ STAGE(clamp_gamut, NoCtx) {
 }
 
 STAGE(set_rgb, const float* rgb) {
-    r = rgb[0];
-    g = rgb[1];
-    b = rgb[2];
+    r = F_(rgb[0]);
+    g = F_(rgb[1]);
+    b = F_(rgb[2]);
 }
 
 STAGE(unbounded_set_rgb, const float* rgb) {
-    r = rgb[0];
-    g = rgb[1];
-    b = rgb[2];
+    r = F_(rgb[0]);
+    g = F_(rgb[1]);
+    b = F_(rgb[2]);
 }
 
 STAGE(swap_rb, NoCtx) {
@@ -2125,26 +2374,26 @@ STAGE(premul_dst, NoCtx) {
 }
 STAGE(unpremul, NoCtx) {
     float inf = sk_bit_cast<float>(0x7f800000);
-    auto scale = if_then_else(1.0f/a < inf, 1.0f/a, 0);
+    F rcp_a = div_(1.0f, a); auto scale = if_then_else(rcp_a < inf, rcp_a, 0);
     r *= scale;
     g *= scale;
     b *= scale;
 }
 STAGE(unpremul_polar, NoCtx) {
     float inf = sk_bit_cast<float>(0x7f800000);
-    auto scale = if_then_else(1.0f/a < inf, 1.0f/a, 0);
+    F rcp_a = div_(1.0f, a); auto scale = if_then_else(rcp_a < inf, rcp_a, 0);
     g *= scale;
     b *= scale;
 }
 
-STAGE(force_opaque    , NoCtx) {  a = 1; }
-STAGE(force_opaque_dst, NoCtx) { da = 1; }
+STAGE(force_opaque    , NoCtx) {  a = F1; }
+STAGE(force_opaque_dst, NoCtx) { da = F1; }
 
 STAGE(rgb_to_hsl, NoCtx) {
     F mx = max(r, max(g,b)),
       mn = min(r, min(g,b)),
       d = mx - mn,
-      d_rcp = 1.0f / d;
+      d_rcp = div_(1.0f, d);
 
     F h = (1/6.0f) *
           if_then_else(mx == mn, 0,
@@ -2154,7 +2403,7 @@ STAGE(rgb_to_hsl, NoCtx) {
 
     F l = (mx + mn) * 0.5f;
     F s = if_then_else(mx == mn, 0,
-                       d / if_then_else(l > 0.5f, 2.0f-mx-mn, mx+mn));
+                       div_(d, if_then_else(l > 0.5f, 2.0f-mx-mn, mx+mn)));
 
     r = h;
     g = s;
@@ -2268,9 +2517,9 @@ STAGE(css_hwb_to_srgb, NoCtx) {
     g *= 0.01f;
     b *= 0.01f;
 
-    F gray = g / (g + b);
+    F gray = div_(g, g + b);
 
-    RGB rgb = css_hsl_to_srgb_(r, 100.0f, 50.0f);
+    RGB rgb = css_hsl_to_srgb_(r, F_(100.0f), F_(50.0f));
     rgb.r = rgb.r * (1 - g - b) + g;
     rgb.g = rgb.g * (1 - g - b) + g;
     rgb.b = rgb.b * (1 - g - b) + g;
@@ -2324,10 +2573,10 @@ SI F lerp(F from, F to, F t) {
 }
 
 STAGE(lerp_1_float, const float* c) {
-    r = lerp(dr, r, *c);
-    g = lerp(dg, g, *c);
-    b = lerp(db, b, *c);
-    a = lerp(da, a, *c);
+    r = lerp(dr, r, F_(*c));
+    g = lerp(dg, g, F_(*c));
+    b = lerp(db, b, F_(*c));
+    a = lerp(da, a, F_(*c));
 }
 STAGE(scale_native, const float scales[]) {
     auto c = sk_unaligned_load<F>(scales);
@@ -2427,8 +2676,8 @@ STAGE(PQish, const skcms_TransferFunction* ctx) {
         U32 sign;
         v = strip_sign(v, &sign);
 
-        F r = approx_powf(max(mad(ctx->b, approx_powf(v, ctx->c), ctx->a), 0.0f)
-                           / (mad(ctx->e, approx_powf(v, ctx->c), ctx->d)),
+        F r = approx_powf(div_(max(mad(ctx->b, approx_powf(v, ctx->c), ctx->a), 0.0f),
+                                mad(ctx->e, approx_powf(v, ctx->c), ctx->d)),
                         ctx->f);
 
         return apply_sign(r, sign);
@@ -2466,7 +2715,7 @@ STAGE(HLGinvish, const skcms_TransferFunction* ctx) {
                     a = ctx->c, b = ctx->d, c = ctx->e,
                     K = ctx->f + 1.0f;
 
-        v /= K;
+        v = div_(v, K);
         F r = if_then_else(v <= 1, R * approx_powf(v, G)
                                  , a * approx_log(v - b) + c);
 
@@ -2480,19 +2729,19 @@ STAGE(HLGinvish, const skcms_TransferFunction* ctx) {
 STAGE(load_a8, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint8_t>(ctx, dx,dy);
 
-    r = g = b = 0.0f;
+    r = g = b = F0;
     a = from_byte(load<U8>(ptr, tail));
 }
 STAGE(load_a8_dst, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint8_t>(ctx, dx,dy);
 
-    dr = dg = db = 0.0f;
+    dr = dg = db = F0;
     da = from_byte(load<U8>(ptr, tail));
 }
 STAGE(gather_a8, const SkRasterPipeline_GatherCtx* ctx) {
     const uint8_t* ptr;
     U32 ix = ix_and_ptr(&ptr, ctx, r,g);
-    r = g = b = 0.0f;
+    r = g = b = F0;
     a = from_byte(gather(ptr, ix));
 }
 STAGE(store_a8, const SkRasterPipeline_MemoryCtx* ctx) {
@@ -2512,19 +2761,19 @@ STAGE(load_565, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint16_t>(ctx, dx,dy);
 
     from_565(load<U16>(ptr, tail), &r,&g,&b);
-    a = 1.0f;
+    a = F1;
 }
 STAGE(load_565_dst, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint16_t>(ctx, dx,dy);
 
     from_565(load<U16>(ptr, tail), &dr,&dg,&db);
-    da = 1.0f;
+    da = F1;
 }
 STAGE(gather_565, const SkRasterPipeline_GatherCtx* ctx) {
     const uint16_t* ptr;
     U32 ix = ix_and_ptr(&ptr, ctx, r,g);
     from_565(gather(ptr, ix), &r,&g,&b);
-    a = 1.0f;
+    a = F1;
 }
 STAGE(store_565, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<uint16_t>(ctx, dx,dy);
@@ -2583,21 +2832,21 @@ STAGE(store_8888, const SkRasterPipeline_MemoryCtx* ctx) {
 STAGE(load_rg88, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint16_t>(ctx, dx, dy);
     from_88(load<U16>(ptr, tail), &r, &g);
-    b = 0;
-    a = 1;
+    b = F0;
+    a = F1;
 }
 STAGE(load_rg88_dst, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint16_t>(ctx, dx, dy);
     from_88(load<U16>(ptr, tail), &dr, &dg);
-    db = 0;
-    da = 1;
+    db = F0;
+    da = F1;
 }
 STAGE(gather_rg88, const SkRasterPipeline_GatherCtx* ctx) {
     const uint16_t* ptr;
     U32 ix = ix_and_ptr(&ptr, ctx, r, g);
     from_88(gather(ptr, ix), &r, &g);
-    b = 0;
-    a = 1;
+    b = F0;
+    a = F1;
 }
 STAGE(store_rg88, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<uint16_t>(ctx, dx, dy);
@@ -2607,18 +2856,18 @@ STAGE(store_rg88, const SkRasterPipeline_MemoryCtx* ctx) {
 
 STAGE(load_a16, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint16_t>(ctx, dx,dy);
-    r = g = b = 0;
+    r = g = b = F0;
     a = from_short(load<U16>(ptr, tail));
 }
 STAGE(load_a16_dst, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint16_t>(ctx, dx, dy);
-    dr = dg = db = 0.0f;
+    dr = dg = db = F0;
     da = from_short(load<U16>(ptr, tail));
 }
 STAGE(gather_a16, const SkRasterPipeline_GatherCtx* ctx) {
     const uint16_t* ptr;
     U32 ix = ix_and_ptr(&ptr, ctx, r, g);
-    r = g = b = 0.0f;
+    r = g = b = F0;
     a = from_short(gather(ptr, ix));
 }
 STAGE(store_a16, const SkRasterPipeline_MemoryCtx* ctx) {
@@ -2630,21 +2879,21 @@ STAGE(store_a16, const SkRasterPipeline_MemoryCtx* ctx) {
 
 STAGE(load_rg1616, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint32_t>(ctx, dx, dy);
-    b = 0; a = 1;
+    b = F0; a = F1;
     from_1616(load<U32>(ptr, tail), &r,&g);
 }
 STAGE(load_rg1616_dst, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint32_t>(ctx, dx, dy);
     from_1616(load<U32>(ptr, tail), &dr, &dg);
-    db = 0;
-    da = 1;
+    db = F0;
+    da = F1;
 }
 STAGE(gather_rg1616, const SkRasterPipeline_GatherCtx* ctx) {
     const uint32_t* ptr;
     U32 ix = ix_and_ptr(&ptr, ctx, r, g);
     from_1616(gather(ptr, ix), &r, &g);
-    b = 0;
-    a = 1;
+    b = F0;
+    a = F1;
 }
 STAGE(store_rg1616, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<uint32_t>(ctx, dx,dy);
@@ -2743,9 +2992,9 @@ STAGE(store_1010102_xr, const SkRasterPipeline_MemoryCtx* ctx) {
     static constexpr float min = -0.752941f;
     static constexpr float max = 1.25098f;
     static constexpr float range = max - min;
-    U32 px = to_unorm((r - min) / range, 1023)
-           | to_unorm((g - min) / range, 1023) << 10
-           | to_unorm((b - min) / range, 1023) << 20
+    U32 px = to_unorm(div_(r - min, range), 1023)
+           | to_unorm(div_(g - min, range), 1023) << 10
+           | to_unorm(div_(b - min, range), 1023) << 20
            | to_unorm(a,    3) << 30;
     store(ptr, px, tail);
 }
@@ -2813,22 +3062,22 @@ STAGE(load_af16, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint16_t>(ctx, dx,dy);
 
     U16 A = load<U16>((const uint16_t*)ptr, tail);
-    r = 0;
-    g = 0;
-    b = 0;
+    r = F0;
+    g = F0;
+    b = F0;
     a = from_half(A);
 }
 STAGE(load_af16_dst, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint16_t>(ctx, dx, dy);
 
     U16 A = load<U16>((const uint16_t*)ptr, tail);
-    dr = dg = db = 0.0f;
+    dr = dg = db = F0;
     da = from_half(A);
 }
 STAGE(gather_af16, const SkRasterPipeline_GatherCtx* ctx) {
     const uint16_t* ptr;
     U32 ix = ix_and_ptr(&ptr, ctx, r, g);
-    r = g = b = 0.0f;
+    r = g = b = F0;
     a = from_half(gather(ptr, ix));
 }
 STAGE(store_af16, const SkRasterPipeline_MemoryCtx* ctx) {
@@ -2843,8 +3092,8 @@ STAGE(load_rgf16, const SkRasterPipeline_MemoryCtx* ctx) {
     load2((const uint16_t*)ptr, tail, &R, &G);
     r = from_half(R);
     g = from_half(G);
-    b = 0;
-    a = 1;
+    b = F0;
+    a = F1;
 }
 STAGE(load_rgf16_dst, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const uint32_t>(ctx, dx, dy);
@@ -2853,8 +3102,8 @@ STAGE(load_rgf16_dst, const SkRasterPipeline_MemoryCtx* ctx) {
     load2((const uint16_t*)ptr, tail, &R, &G);
     dr = from_half(R);
     dg = from_half(G);
-    db = 0;
-    da = 1;
+    db = F0;
+    da = F1;
 }
 STAGE(gather_rgf16, const SkRasterPipeline_GatherCtx* ctx) {
     const uint32_t* ptr;
@@ -2865,8 +3114,8 @@ STAGE(gather_rgf16, const SkRasterPipeline_GatherCtx* ctx) {
     load2((const uint16_t*)&px, 0, &R, &G);
     r = from_half(R);
     g = from_half(G);
-    b = 0;
-    a = 1;
+    b = F0;
+    a = F1;
 }
 STAGE(store_rgf16, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<uint32_t>(ctx, dx, dy);
@@ -2898,8 +3147,8 @@ STAGE(store_f32, const SkRasterPipeline_MemoryCtx* ctx) {
 STAGE(load_rgf32, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<const float>(ctx, 2*dx,2*dy);
     load2(ptr, tail, &r, &g);
-    b = 0;
-    a = 1;
+    b = F0;
+    a = F1;
 }
 STAGE(store_rgf32, const SkRasterPipeline_MemoryCtx* ctx) {
     auto ptr = ptr_at_xy<float>(ctx, 2*dx,2*dy);
@@ -2924,7 +3173,7 @@ SI F exclusive_mirror(F v, const SkRasterPipeline_TileCtx* ctx) {
     // the logical infinite image. This is tested by mirror_tile GM. Note that all values
     // that have a non-zero bias applied are > 0.
     auto biasInUlps = trunc_(s);
-    return sk_bit_cast<F>(sk_bit_cast<U32>(m) + ctx->mirrorBiasDir*biasInUlps);
+    return sk_bit_cast<F>(sk_bit_cast<U32>(m) + mul_lanes(biasInUlps, (uint32_t)ctx->mirrorBiasDir));
 }
 // Tile x or y to [0,limit) == [0,limit - 1 ulp] (think, sampling from images).
 // The gather stages will hard clamp the output of these stages to [0,limit)...
@@ -2980,24 +3229,24 @@ STAGE(check_decal_mask, SkRasterPipeline_DecalTileCtx* ctx) {
 
 STAGE(alpha_to_gray, NoCtx) {
     r = g = b = a;
-    a = 1;
+    a = F1;
 }
 STAGE(alpha_to_gray_dst, NoCtx) {
     dr = dg = db = da;
-    da = 1;
+    da = F1;
 }
 STAGE(alpha_to_red, NoCtx) {
     r = a;
-    a = 1;
+    a = F1;
 }
 STAGE(alpha_to_red_dst, NoCtx) {
     dr = da;
-    da = 1;
+    da = F1;
 }
 
 STAGE(bt709_luminance_or_luma_to_alpha, NoCtx) {
     a = r*0.2126f + g*0.7152f + b*0.0722f;
-    r = g = b = 0;
+    r = g = b = F0;
 }
 STAGE(bt709_luminance_or_luma_to_rgb, NoCtx) {
     r = g = b = r*0.2126f + g*0.7152f + b*0.0722f;
@@ -3095,17 +3344,17 @@ SI void gradient_lookup(const SkRasterPipeline_GradientCtx* c, U32 idx, F t,
 
 STAGE(evenly_spaced_gradient, const SkRasterPipeline_GradientCtx* c) {
     auto t = r;
-    auto idx = trunc_(t * (c->stopCount-1));
+    auto idx = trunc_(t * (float)(c->stopCount-1));
     gradient_lookup(c, idx, t, &r, &g, &b, &a);
 }
 
 STAGE(gradient, const SkRasterPipeline_GradientCtx* c) {
     auto t = r;
-    U32 idx = 0;
+    U32 idx = U32_(0);
 
     // N.B. The loop starts at 1 because idx 0 is the color to use before the first stop.
     for (size_t i = 1; i < c->stopCount; i++) {
-        idx += if_then_else(t >= c->ts[i], U32(1), U32(0));
+        idx += if_then_else(t >= c->ts[i], U32_(1), U32_(0));
     }
 
     gradient_lookup(c, idx, t, &r, &g, &b, &a);
@@ -3125,7 +3374,7 @@ STAGE(xy_to_unit_angle, NoCtx) {
     F xabs = abs_(X),
       yabs = abs_(Y);
 
-    F slope = min(xabs, yabs)/max(xabs, yabs);
+    F slope = div_(min(xabs, yabs), max(xabs, yabs));
     F s = slope * slope;
 
     // Use a 7th degree polynomial to approximate atan.
@@ -3162,7 +3411,7 @@ STAGE(xy_to_2pt_conical_strip, const SkRasterPipeline_2PtConicalCtx* ctx) {
 
 STAGE(xy_to_2pt_conical_focal_on_circle, NoCtx) {
     F x = r, y = g, &t = r;
-    t = x + y*y / x; // (x^2 + y^2) / x
+    t = x + div_(y*y, x); // (x^2 + y^2) / x
 }
 
 STAGE(xy_to_2pt_conical_well_behaved, const SkRasterPipeline_2PtConicalCtx* ctx) {
@@ -3193,14 +3442,14 @@ STAGE(alter_2pt_conical_unswap, NoCtx) {
 STAGE(mask_2pt_conical_nan, SkRasterPipeline_2PtConicalCtx* c) {
     F& t = r;
     auto is_degenerate = (t != t); // NaN
-    t = if_then_else(is_degenerate, F(0), t);
+    t = if_then_else(is_degenerate, F0, t);
     sk_unaligned_store(&c->fMask, cond_to_mask(!is_degenerate));
 }
 
 STAGE(mask_2pt_conical_degenerates, SkRasterPipeline_2PtConicalCtx* c) {
     F& t = r;
     auto is_degenerate = (t <= 0) | (t != t);
-    t = if_then_else(is_degenerate, F(0), t);
+    t = if_then_else(is_degenerate, F0, t);
     sk_unaligned_store(&c->fMask, cond_to_mask(!is_degenerate));
 }
 
@@ -3266,7 +3515,7 @@ SI void bilinear_y(SkRasterPipeline_SamplerCtx* ctx, F* y) {
 STAGE(bilinear_setup, SkRasterPipeline_SamplerCtx* ctx) {
     save_xy(&r, &g, ctx);
     // Init for accumulate
-    dr = dg = db = da = 0;
+    dr = dg = db = da = F0;
 }
 
 STAGE(bilinear_nx, SkRasterPipeline_SamplerCtx* ctx) { bilinear_x<-1>(ctx, &r); }
@@ -3326,7 +3575,7 @@ STAGE(bicubic_setup, SkRasterPipeline_SamplerCtx* ctx) {
     sk_unaligned_store(ctx->wy[3], bicubic_wts(fy, w[3], w[7], w[11], w[15]));
 
     // Init for accumulate
-    dr = dg = db = da = 0;
+    dr = dg = db = da = F0;
 }
 
 STAGE(bicubic_n3x, SkRasterPipeline_SamplerCtx* ctx) { bicubic_x<-3>(ctx, &r); }
@@ -3355,10 +3604,10 @@ STAGE(mipmap_linear_update, SkRasterPipeline_MipmapCtx* ctx) {
 }
 
 STAGE(mipmap_linear_finish, SkRasterPipeline_MipmapCtx* ctx) {
-    r = lerp(sk_unaligned_load<F>(ctx->r), r, ctx->lowerWeight);
-    g = lerp(sk_unaligned_load<F>(ctx->g), g, ctx->lowerWeight);
-    b = lerp(sk_unaligned_load<F>(ctx->b), b, ctx->lowerWeight);
-    a = lerp(sk_unaligned_load<F>(ctx->a), a, ctx->lowerWeight);
+    r = lerp(sk_unaligned_load<F>(ctx->r), r, F_(ctx->lowerWeight));
+    g = lerp(sk_unaligned_load<F>(ctx->g), g, F_(ctx->lowerWeight));
+    b = lerp(sk_unaligned_load<F>(ctx->b), b, F_(ctx->lowerWeight));
+    a = lerp(sk_unaligned_load<F>(ctx->a), a, F_(ctx->lowerWeight));
 }
 
 STAGE(callback, SkRasterPipeline_CallbackCtx* c) {
@@ -3384,7 +3633,7 @@ STAGE_TAIL(set_base_pointer, std::byte* p) {
 
 STAGE_TAIL(init_lane_masks, NoCtx) {
     uint32_t iota[] = {0,1,2,3,4,5,6,7};
-    I32 mask = tail ? cond_to_mask(sk_unaligned_load<U32>(iota) < tail) : I32(~0);
+    I32 mask = tail ? cond_to_mask(sk_unaligned_load<U32>(iota) < tail) : I32_(~0);
     r = g = b = a = sk_bit_cast<F>(mask);
 }
 
@@ -3395,10 +3644,10 @@ STAGE_TAIL(store_device_xy01, F* dst) {
         0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f,
         8.5f, 9.5f,10.5f,11.5f,12.5f,13.5f,14.5f,15.5f,
     };
-    dst[0] = cast(dx) + sk_unaligned_load<F>(iota);
-    dst[1] = cast(dy) + 0.5f;
-    dst[2] = 0.0f;
-    dst[3] = 1.0f;
+    dst[0] = cast(U32_(dx)) + sk_unaligned_load<F>(iota);
+    dst[1] = cast(U32_(dy)) + 0.5f;
+    dst[2] = F0;
+    dst[3] = F1;
 }
 
 STAGE_TAIL(exchange_src, F* rgba) {
@@ -3596,52 +3845,52 @@ STAGE_TAIL(trace_var, SkRasterPipeline_TraceVarCtx* ctx) {
 STAGE_TAIL(copy_uniform, SkRasterPipeline_UniformCtx* ctx) {
     const float* src = ctx->src;
     F* dst = (F*)ctx->dst;
-    dst[0] = src[0];
+    dst[0] = F_(src[0]);
 }
 STAGE_TAIL(copy_2_uniforms, SkRasterPipeline_UniformCtx* ctx) {
     const float* src = ctx->src;
     F* dst = (F*)ctx->dst;
-    dst[0] = src[0];
-    dst[1] = src[1];
+    dst[0] = F_(src[0]);
+    dst[1] = F_(src[1]);
 }
 STAGE_TAIL(copy_3_uniforms, SkRasterPipeline_UniformCtx* ctx) {
     const float* src = ctx->src;
     F* dst = (F*)ctx->dst;
-    dst[0] = src[0];
-    dst[1] = src[1];
-    dst[2] = src[2];
+    dst[0] = F_(src[0]);
+    dst[1] = F_(src[1]);
+    dst[2] = F_(src[2]);
 }
 STAGE_TAIL(copy_4_uniforms, SkRasterPipeline_UniformCtx* ctx) {
     const float* src = ctx->src;
     F* dst = (F*)ctx->dst;
-    dst[0] = src[0];
-    dst[1] = src[1];
-    dst[2] = src[2];
-    dst[3] = src[3];
+    dst[0] = F_(src[0]);
+    dst[1] = F_(src[1]);
+    dst[2] = F_(src[2]);
+    dst[3] = F_(src[3]);
 }
 
 STAGE_TAIL(copy_constant, SkRasterPipeline_ConstantCtx* packed) {
     auto ctx = SkRPCtxUtils::Unpack(packed);
     F* dst = (F*)(base + ctx.dst);
-    F value = ctx.value;
+    F value = F_(ctx.value);
     dst[0] = value;
 }
 STAGE_TAIL(splat_2_constants, SkRasterPipeline_ConstantCtx* packed) {
     auto ctx = SkRPCtxUtils::Unpack(packed);
     F* dst = (F*)(base + ctx.dst);
-    F value = ctx.value;
+    F value = F_(ctx.value);
     dst[0] = dst[1] = value;
 }
 STAGE_TAIL(splat_3_constants, SkRasterPipeline_ConstantCtx* packed) {
     auto ctx = SkRPCtxUtils::Unpack(packed);
     F* dst = (F*)(base + ctx.dst);
-    F value = ctx.value;
+    F value = F_(ctx.value);
     dst[0] = dst[1] = dst[2] = value;
 }
 STAGE_TAIL(splat_4_constants, SkRasterPipeline_ConstantCtx* packed) {
     auto ctx = SkRPCtxUtils::Unpack(packed);
     F* dst = (F*)(base + ctx.dst);
-    F value = ctx.value;
+    F value = F_(ctx.value);
     dst[0] = dst[1] = dst[2] = dst[3] = value;
 }
 
@@ -3680,7 +3929,7 @@ SI void copy_n_immutable_unmasked_fn(SkRasterPipeline_BinaryOpCtx* packed, std::
     // Broadcast the scalars into the destination.
     F* dst = (F*)(base + ctx.dst);
     SK_UNROLL for (int index = 0; index < NumSlots; ++index) {
-        dst[index] = values[index];
+        dst[index] = F_(values[index]);
     }
 }
 
@@ -3803,7 +4052,7 @@ STAGE_TAIL(swizzle_copy_4_slots_masked, SkRasterPipeline_SwizzleCopyCtx* ctx) {
 STAGE_TAIL(copy_from_indirect_unmasked, SkRasterPipeline_CopyIndirectCtx* ctx) {
     // Clamp the indirect offsets to stay within the limit.
     U32 offsets = *(U32*)ctx->indirectOffset;
-    offsets = min(offsets, ctx->indirectLimit);
+    offsets = min(offsets, U32_(ctx->indirectLimit));
 
     // Scale up the offsets to account for the N lanes per value.
     offsets *= N;
@@ -3826,7 +4075,7 @@ STAGE_TAIL(copy_from_indirect_unmasked, SkRasterPipeline_CopyIndirectCtx* ctx) {
 STAGE_TAIL(copy_from_indirect_uniform_unmasked, SkRasterPipeline_CopyIndirectCtx* ctx) {
     // Clamp the indirect offsets to stay within the limit.
     U32 offsets = *(U32*)ctx->indirectOffset;
-    offsets = min(offsets, ctx->indirectLimit);
+    offsets = min(offsets, U32_(ctx->indirectLimit));
 
     // Use gather to perform indirect lookups; write the results into `dst`.
     const float* src = ctx->src;
@@ -3842,7 +4091,7 @@ STAGE_TAIL(copy_from_indirect_uniform_unmasked, SkRasterPipeline_CopyIndirectCtx
 STAGE_TAIL(copy_to_indirect_masked, SkRasterPipeline_CopyIndirectCtx* ctx) {
     // Clamp the indirect offsets to stay within the limit.
     U32 offsets = *(U32*)ctx->indirectOffset;
-    offsets = min(offsets, ctx->indirectLimit);
+    offsets = min(offsets, U32_(ctx->indirectLimit));
 
     // Scale up the offsets to account for the N lanes per value.
     offsets *= N;
@@ -3866,7 +4115,7 @@ STAGE_TAIL(copy_to_indirect_masked, SkRasterPipeline_CopyIndirectCtx* ctx) {
 STAGE_TAIL(swizzle_copy_to_indirect_masked, SkRasterPipeline_SwizzleCopyIndirectCtx* ctx) {
     // Clamp the indirect offsets to stay within the limit.
     U32 offsets = *(U32*)ctx->indirectOffset;
-    offsets = min(offsets, ctx->indirectLimit);
+    offsets = min(offsets, U32_(ctx->indirectLimit));
 
     // Scale up the offsets to account for the N lanes per value.
     offsets *= N;
@@ -4087,7 +4336,11 @@ SI void apply_binary_immediate(SkRasterPipeline_ConstantCtx* packed, std::byte* 
     auto ctx = SkRPCtxUtils::Unpack(packed);
     V* dst = (V*)(base + ctx.dst);         // get a pointer to the destination
     S scalar = sk_bit_cast<S>(ctx.value);  // bit-pun the constant value as desired
+    #if defined(JUMPER_IS_VMX)
+    V src = {scalar, scalar, scalar, scalar}; // broadcast the constant value (its bits: no arithmetic)
+#else
     V src = scalar;                        // broadcast the constant value into a vector
+#endif
     SK_UNROLL for (int index = 0; index < N; ++index) {
         ApplyFn(dst, &src);                // perform the operation
         dst += 1;
@@ -4106,6 +4359,13 @@ SI void sub_fn(T* dst, T* src) {
 
 template <typename T>
 SI void mul_fn(T* dst, T* src) {
+#if defined(JUMPER_IS_VMX)
+    if constexpr (!std::is_same_v<T, F>) {
+        T d = *dst, s = *src;
+        *dst = T{d[0]*s[0], d[1]*s[1], d[2]*s[2], d[3]*s[3]};
+        return;
+    }
+#endif
     *dst *= *src;
 }
 
@@ -4115,8 +4375,10 @@ SI void div_fn(T* dst, T* src) {
     if constexpr (!std::is_same_v<T, F>) {
         // We will crash if we integer-divide against zero. Convert 0 to ~0 to avoid this.
         divisor |= cond_to_mask(divisor == 0);
+        *dst /= divisor;
+    } else {
+        *dst = div_(*dst, divisor);
     }
-    *dst /= divisor;
 }
 
 SI void bitwise_and_fn(I32* dst, I32* src) {
@@ -4178,7 +4440,7 @@ SI void pow_fn(F* dst, F* src) {
 }
 
 SI void mod_fn(F* dst, F* src) {
-    *dst = *dst - *src * floor_(*dst / *src);
+    *dst = *dst - *src * floor_(div_(*dst, *src));
 }
 
 #define DECLARE_N_WAY_BINARY_FLOAT(name)                                \
@@ -4428,7 +4690,7 @@ SI void mix_fn(I32* a, I32* x, I32* y) {
 }
 
 SI void smoothstep_fn(F* edge0, F* edge1, F* x) {
-    F t = clamp_01_((*x - *edge0) / (*edge1 - *edge0));
+    F t = clamp_01_(div_(*x - *edge0, *edge1 - *edge0));
     *edge0 = t * t * (3.0 - 2.0 * t);
 }
 
@@ -4489,7 +4751,7 @@ STAGE(bilerp_clamp_8888, const SkRasterPipeline_GatherCtx* ctx) {
       fy = fract(cy + 0.5f);
 
     // We'll accumulate the color of all four samples into {r,g,b,a} directly.
-    r = g = b = a = 0;
+    r = g = b = a = F0;
 
     for (float py = -0.5f; py <= +0.5f; py += 1.0f)
     for (float px = -0.5f; px <= +0.5f; px += 1.0f) {
@@ -4531,7 +4793,7 @@ STAGE(bicubic_clamp_8888, const SkRasterPipeline_GatherCtx* ctx) {
       fy = fract(cy + 0.5f);
 
     // We'll accumulate the color of all four samples into {r,g,b,a} directly.
-    r = g = b = a = 0;
+    r = g = b = a = F0;
 
     const float* w = ctx->weights;
     const F scaley[4] = {bicubic_wts(fy, w[0], w[4], w[ 8], w[12]),
@@ -4581,15 +4843,16 @@ STAGE(swizzle, void* ctx) {
             case 'g': *o[i] = ig;   break;
             case 'b': *o[i] = ib;   break;
             case 'a': *o[i] = ia;   break;
-            case '0': *o[i] = F(0); break;
-            case '1': *o[i] = F(1); break;
+            case '0': *o[i] = F0;   break;
+            case '1': *o[i] = F1;   break;
             default:                break;
         }
     }
 }
 
 namespace lowp {
-#if defined(JUMPER_IS_SCALAR) || defined(SK_DISABLE_LOWP_RASTER_PIPELINE)
+// xsdk: no lowp on VMX yet: its 16-bit lanes multiply, and VMX128 has no integer vector multiply.
+#if defined(JUMPER_IS_SCALAR) || defined(SK_DISABLE_LOWP_RASTER_PIPELINE) || defined(JUMPER_IS_VMX)
     // If we're not compiled by Clang, or otherwise switched into scalar mode (old Clang, manually),
     // we don't generate lowp stages.  All these nullptrs will tell SkJumper.cpp to always use the
     // highp float pipeline.

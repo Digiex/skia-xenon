@@ -686,6 +686,19 @@ SI void sample_clut_16(const uint8_t* grid_16, I32 ix, F* r, F* g, F* b, F* a) {
     *a = F_from_U16_BE(gather_16(grid_16, 4*ix+3));
 }
 
+#if N > 1 && defined(__ALTIVEC__) && !defined(__clang__)
+    // xsdk: lane by lane. Xenon's VMX128 has no integer vector multiply (AltiVec's vmulouh and vmsumuhm were
+    // dropped), and GCC would emit them for I32 * int.
+    SI I32 mul_lanes(I32 v, int k) {
+        for (int i = 0; i < N; ++i) {
+            v[i] *= k;
+        }
+        return v;
+    }
+#else
+    SI I32 mul_lanes(I32 v, int k) { return v * k; }
+#endif
+
 static void clut(uint32_t input_channels, uint32_t output_channels,
                  const uint8_t grid_points[4], const uint8_t* grid_8, const uint8_t* grid_16,
                  F* r, F* g, F* b, F* a) {
@@ -709,8 +722,8 @@ static void clut(uint32_t input_channels, uint32_t output_channels,
         I32 lo = cast<I32>(            x      ),   // i.e. trunc(x) == floor(x) here.
             hi = cast<I32>(minus_1_ulp(x+1.0f));
         // Notice how we fold in the accumulated stride across previous dimensions here.
-        index[i+0] = lo * stride;
-        index[i+4] = hi * stride;
+        index[i+0] = mul_lanes(lo, stride);
+        index[i+4] = mul_lanes(hi, stride);
         stride *= grid_points[i];
 
         // We'll interpolate between those two integer grid points by t.
