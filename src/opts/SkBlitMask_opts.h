@@ -161,6 +161,68 @@ namespace SK_OPTS_NS {
         } while (--height != 0);
     }
 
+#elif defined(__XSDK__)
+    // Xenon's VMX128 has no integer vector multiply, so Sk4px's byte multiplies (skvx::approx_scale) run lane by
+    // lane through memory. Two channels share a 32-bit multiply instead, with the same results:
+    // approx_scale(x, y) = (x*y + x) >> 8 = x*(y + 1) >> 8, at most 255*256 in a 16-bit lane. scale is y + 1.
+    static inline uint32_t xsdk_scale(uint32_t c, uint32_t scale) {
+        return ((((c & 0x00FF00FF) * scale) >> 8) & 0x00FF00FF) | ((((c >> 8) & 0x00FF00FF) * scale) & 0xFF00FF00);
+    }
+
+    // s*aa + d*(1 - s.alpha*aa); the two never carry into the next byte (as Sk4px's version notes).
+    static void blit_mask_d32_a8_general(SkPMColor* dst, size_t dstRB,
+                                         const SkAlpha* mask, size_t maskRB,
+                                         SkColor color, int w, int h) {
+        const uint32_t s = SkPreMultiplyColor(color);
+        while (h --> 0) {
+            for (int x = 0; x < w; x++) {
+                const uint32_t aa = mask[x];
+                if (aa) {
+                    const uint32_t left = xsdk_scale(s, aa + 1);
+                    dst[x] = left + xsdk_scale(dst[x], 256 - ((left >> SK_A32_SHIFT) & 0xFF));
+                }
+            }
+            dst  +=  dstRB / sizeof(*dst);
+            mask += maskRB / sizeof(*mask);
+        }
+    }
+
+    // s*aa + d*(1 - aa): at most 255*257/256 a byte, so no carry.
+    static void blit_mask_d32_a8_opaque(SkPMColor* dst, size_t dstRB,
+                                        const SkAlpha* mask, size_t maskRB,
+                                        SkColor color, int w, int h) {
+        SkASSERT(SkColorGetA(color) == 0xFF);
+        const uint32_t s = SkPreMultiplyColor(color);
+        while (h --> 0) {
+            for (int x = 0; x < w; x++) {
+                const uint32_t aa = mask[x];
+                if (aa == 255) {
+                    dst[x] = s;
+                } else if (aa) {
+                    dst[x] = xsdk_scale(s, aa + 1) + xsdk_scale(dst[x], 256 - aa);
+                }
+            }
+            dst  +=  dstRB / sizeof(*dst);
+            mask += maskRB / sizeof(*mask);
+        }
+    }
+
+    // aa in alpha, plus d*(1 - aa).
+    static void blit_mask_d32_a8_black(SkPMColor* dst, size_t dstRB,
+                                       const SkAlpha* mask, size_t maskRB,
+                                       int w, int h) {
+        while (h --> 0) {
+            for (int x = 0; x < w; x++) {
+                const uint32_t aa = mask[x];
+                if (aa) {
+                    dst[x] = (aa << SK_A32_SHIFT) + xsdk_scale(dst[x], 256 - aa);
+                }
+            }
+            dst  +=  dstRB / sizeof(*dst);
+            mask += maskRB / sizeof(*mask);
+        }
+    }
+
 #else
     static void blit_mask_d32_a8_general(SkPMColor* dst, size_t dstRB,
                                          const SkAlpha* mask, size_t maskRB,
