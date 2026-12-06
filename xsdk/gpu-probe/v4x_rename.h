@@ -1,0 +1,11 @@
+// Renames vulkan4xenon's query entry points when its physical_device.c is built for the PC, so that probe.cpp can answer
+// Skia's queries with them while lavapipe does the drawing.
+#define vkGetPhysicalDeviceProperties v4x_GetPhysicalDeviceProperties
+#define vkGetPhysicalDeviceFeatures v4x_GetPhysicalDeviceFeatures
+#define vkGetPhysicalDeviceQueueFamilyProperties v4x_GetPhysicalDeviceQueueFamilyProperties
+#define vkGetPhysicalDeviceMemoryProperties v4x_GetPhysicalDeviceMemoryProperties
+#define vkGetPhysicalDeviceFormatProperties v4x_GetPhysicalDeviceFormatProperties
+#define vkGetPhysicalDeviceImageFormatProperties v4x_GetPhysicalDeviceImageFormatProperties
+#define vkGetPhysicalDeviceSparseImageFormatProperties v4x_GetPhysicalDeviceSparseImageFormatProperties
+#define vkEnumerateDeviceExtensionProperties v4x_EnumerateDeviceExtensionProperties
+#define vkEnumerateDeviceLayerProperties v4x_EnumerateDeviceLayerProperties
