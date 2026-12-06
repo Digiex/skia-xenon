@@ -49,7 +49,7 @@ gr_direct_context_t* gr_recording_context_get_direct_context(gr_recording_contex
 // GrDirectContext
 
 gr_direct_context_t* gr_direct_context_make_gl(const gr_glinterface_t* glInterface) {
-    return SK_ONLY_GPU(ToGrDirectContext(GrDirectContext::MakeGL(sk_ref_sp(AsGrGLInterface(glInterface))).release()), nullptr);
+    return SK_ONLY_GL(ToGrDirectContext(GrDirectContext::MakeGL(sk_ref_sp(AsGrGLInterface(glInterface))).release()), nullptr);
 }
 
 gr_direct_context_t* gr_direct_context_make_gl_with_options(const gr_glinterface_t* glInterface, const gr_context_options_t* options) {
@@ -58,7 +58,7 @@ gr_direct_context_t* gr_direct_context_make_gl_with_options(const gr_glinterface
         if (options) {
             opts = AsGrContextOptions(options);
         })
-    return SK_ONLY_GPU(ToGrDirectContext(GrDirectContext::MakeGL(sk_ref_sp(AsGrGLInterface(glInterface)), opts).release()), nullptr);
+    return SK_ONLY_GL(ToGrDirectContext(GrDirectContext::MakeGL(sk_ref_sp(AsGrGLInterface(glInterface)), opts).release()), nullptr);
 }
 
 gr_direct_context_t* gr_direct_context_make_vulkan(const gr_vk_backendcontext_t vkBackendContext) {
@@ -175,35 +175,35 @@ void gr_direct_context_purge_unlocked_resources(gr_direct_context_t* context, bo
 // GrGLInterface
 
 const gr_glinterface_t* gr_glinterface_create_native_interface(void) {
-    return SK_ONLY_GPU(ToGrGLInterface(GrGLMakeNativeInterface().release()), nullptr);
+    return SK_ONLY_GL(ToGrGLInterface(GrGLMakeNativeInterface().release()), nullptr);
 }
 
 const gr_glinterface_t* gr_glinterface_assemble_interface(void* ctx, gr_gl_get_proc get) {
-    return SK_ONLY_GPU(ToGrGLInterface(GrGLMakeAssembledInterface(ctx, get).release()), nullptr);
+    return SK_ONLY_GL(ToGrGLInterface(GrGLMakeAssembledInterface(ctx, get).release()), nullptr);
 }
 
 const gr_glinterface_t* gr_glinterface_assemble_gl_interface(void* ctx, gr_gl_get_proc get) {
-    return SK_ONLY_GPU(ToGrGLInterface(GrGLMakeAssembledGLInterface(ctx, get).release()), nullptr);
+    return SK_ONLY_GL(ToGrGLInterface(GrGLMakeAssembledGLInterface(ctx, get).release()), nullptr);
 }
 
 const gr_glinterface_t* gr_glinterface_assemble_gles_interface(void* ctx, gr_gl_get_proc get) {
-    return SK_ONLY_GPU(ToGrGLInterface(GrGLMakeAssembledGLESInterface(ctx, get).release()), nullptr);
+    return SK_ONLY_GL(ToGrGLInterface(GrGLMakeAssembledGLESInterface(ctx, get).release()), nullptr);
 }
 
 const gr_glinterface_t* gr_glinterface_assemble_webgl_interface(void* ctx, gr_gl_get_proc get) {
-    return SK_ONLY_GPU(ToGrGLInterface(GrGLMakeAssembledWebGLInterface(ctx, get).release()), nullptr);
+    return SK_ONLY_GL(ToGrGLInterface(GrGLMakeAssembledWebGLInterface(ctx, get).release()), nullptr);
 }
 
 void gr_glinterface_unref(const gr_glinterface_t* glInterface) {
-    SK_ONLY_GPU(SkSafeUnref(AsGrGLInterface(glInterface)));
+    SK_ONLY_GL(SkSafeUnref(AsGrGLInterface(glInterface)));
 }
 
 bool gr_glinterface_validate(const gr_glinterface_t* glInterface) {
-    return SK_ONLY_GPU(AsGrGLInterface(glInterface)->validate(), false);
+    return SK_ONLY_GL(AsGrGLInterface(glInterface)->validate(), false);
 }
 
 bool gr_glinterface_has_extension(const gr_glinterface_t* glInterface, const char* extension) {
-    return SK_ONLY_GPU(AsGrGLInterface(glInterface)->hasExtension(extension), false);
+    return SK_ONLY_GL(AsGrGLInterface(glInterface)->hasExtension(extension), false);
 }
 
 // GrVkExtensions
@@ -234,7 +234,7 @@ bool gr_vk_extensions_has_extension(gr_vk_extensions_t* extensions, const char* 
 // GrBackendTexture
 
 gr_backendtexture_t* gr_backendtexture_new_gl(int width, int height, bool mipmapped, const gr_gl_textureinfo_t* glInfo) {
-    return SK_ONLY_GPU(ToGrBackendTexture(new GrBackendTexture(GrBackendTextures::MakeGL(width, height, (GrMipMapped)mipmapped, *AsGrGLTextureInfo(glInfo)))), nullptr);
+    return SK_ONLY_GL(ToGrBackendTexture(new GrBackendTexture(GrBackendTextures::MakeGL(width, height, (GrMipMapped)mipmapped, *AsGrGLTextureInfo(glInfo)))), nullptr);
 }
 
 gr_backendtexture_t* gr_backendtexture_new_vulkan(int width, int height, const gr_vk_imageinfo_t* vkInfo) {
@@ -274,14 +274,14 @@ gr_backend_t gr_backendtexture_get_backend(const gr_backendtexture_t* texture) {
 }
 
 bool gr_backendtexture_get_gl_textureinfo(const gr_backendtexture_t* texture, gr_gl_textureinfo_t* glInfo) {
-    return SK_ONLY_GPU(GrBackendTextures::GetGLTextureInfo(*AsGrBackendTexture(texture), AsGrGLTextureInfo(glInfo)), false);
+    return SK_ONLY_GL(GrBackendTextures::GetGLTextureInfo(*AsGrBackendTexture(texture), AsGrGLTextureInfo(glInfo)), false);
 }
 
 
 // GrBackendRenderTarget
 
 gr_backendrendertarget_t* gr_backendrendertarget_new_gl(int width, int height, int samples, int stencils, const gr_gl_framebufferinfo_t* glInfo) {
-    return SK_ONLY_GPU(ToGrBackendRenderTarget(new GrBackendRenderTarget(GrBackendRenderTargets::MakeGL(width, height, samples, stencils, *AsGrGLFramebufferInfo(glInfo)))), nullptr);
+    return SK_ONLY_GL(ToGrBackendRenderTarget(new GrBackendRenderTarget(GrBackendRenderTargets::MakeGL(width, height, samples, stencils, *AsGrGLFramebufferInfo(glInfo)))), nullptr);
 }
 
 gr_backendrendertarget_t* gr_backendrendertarget_new_vulkan(int width, int height, const gr_vk_imageinfo_t* vkImageInfo) {
@@ -325,5 +325,5 @@ gr_backend_t gr_backendrendertarget_get_backend(const gr_backendrendertarget_t* 
 }
 
 bool gr_backendrendertarget_get_gl_framebufferinfo(const gr_backendrendertarget_t* rendertarget, gr_gl_framebufferinfo_t* glInfo) {
-    return SK_ONLY_GPU(GrBackendRenderTargets::GetGLFramebufferInfo(*AsGrBackendRenderTarget(rendertarget), AsGrGLFramebufferInfo(glInfo)), false);
+    return SK_ONLY_GL(GrBackendRenderTargets::GetGLFramebufferInfo(*AsGrBackendRenderTarget(rendertarget), AsGrGLFramebufferInfo(glInfo)), false);
 }

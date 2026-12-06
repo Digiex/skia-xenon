@@ -28,6 +28,12 @@
 #    include "include/gpu/gl/GrGLInterface.h"
 #    include "include/gpu/gl/GrGLAssembleInterface.h"
 #    define SK_ONLY_GPU(...) SK_FIRST_ARG(__VA_ARGS__)
+// xsdk: a build with Ganesh on Vulkan alone (the console's) has no GL backend to call.
+#    if defined(SK_GL)
+#        define SK_ONLY_GL(...) SK_FIRST_ARG(__VA_ARGS__)
+#    else
+#        define SK_ONLY_GL(...) SK_SKIP_ARG(__VA_ARGS__)
+#    endif
 #    if SK_VULKAN
 #        include "include/gpu/vk/GrVkTypes.h"
 #        include "include/gpu/vk/GrVkBackendContext.h"
@@ -50,6 +56,7 @@
 #    endif
 #else // !SK_GANESH
 #    define SK_ONLY_GPU(...) SK_SKIP_ARG(__VA_ARGS__)
+#    define SK_ONLY_GL(...) SK_SKIP_ARG(__VA_ARGS__)
 #    define SK_ONLY_VULKAN(...) SK_SKIP_ARG(__VA_ARGS__)
 #    define SK_ONLY_METAL(...) SK_SKIP_ARG(__VA_ARGS__)
 #    define SK_ONLY_DIRECT3D(...) SK_SKIP_ARG(__VA_ARGS__)
