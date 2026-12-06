@@ -55,6 +55,101 @@
 
 #include <utility>
 
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+#include <map>
+namespace {
+// Without VMA (vma is off for the console) Skia makes no allocator of its own, and SkiaSharp hands it none. This one
+// gives each image and buffer a VkDeviceMemory of its own, which is how vulkan4xenon hands memory out anyway.
+class XenosMemoryAllocator : public skgpu::VulkanMemoryAllocator {
+public:
+    XenosMemoryAllocator(VkPhysicalDevice phys, VkDevice device, sk_sp<const skgpu::VulkanInterface> vk)
+            : fDevice(device), fVk(std::move(vk)) {
+        fVk->fFunctions.fGetPhysicalDeviceMemoryProperties(phys, &fProps);
+    }
+    VkResult allocateImageMemory(VkImage image, uint32_t, skgpu::VulkanBackendMemory* memory) override {
+        VkMemoryRequirements req;
+        fVk->fFunctions.fGetImageMemoryRequirements(fDevice, image, &req);
+        VkResult r = this->allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memory);
+        if (r == VK_SUCCESS) {
+            r = fVk->fFunctions.fBindImageMemory(fDevice, image, fAllocs[*memory].memory, 0);
+        }
+        return r;
+    }
+    VkResult allocateBufferMemory(VkBuffer buffer, BufferUsage usage, uint32_t,
+                                  skgpu::VulkanBackendMemory* memory) override {
+        VkMemoryRequirements req;
+        fVk->fFunctions.fGetBufferMemoryRequirements(fDevice, buffer, &req);
+        VkMemoryPropertyFlags want = usage == BufferUsage::kGpuOnly
+                ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        VkResult r = this->allocate(req, want, memory);
+        if (r == VK_SUCCESS) {
+            r = fVk->fFunctions.fBindBufferMemory(fDevice, buffer, fAllocs[*memory].memory, 0);
+        }
+        return r;
+    }
+    void getAllocInfo(const skgpu::VulkanBackendMemory& memory, skgpu::VulkanAlloc* alloc) const override {
+        const Alloc& a = fAllocs.at(memory);
+        alloc->fMemory = a.memory;
+        alloc->fOffset = 0;
+        alloc->fSize = a.size;
+        alloc->fFlags = a.mappable ? skgpu::VulkanAlloc::kMappable_Flag : 0;
+        alloc->fBackendMemory = memory;
+    }
+    VkResult mapMemory(const skgpu::VulkanBackendMemory& memory, void** data) override {
+        return fVk->fFunctions.fMapMemory(fDevice, fAllocs[memory].memory, 0, VK_WHOLE_SIZE, 0, data);
+    }
+    void unmapMemory(const skgpu::VulkanBackendMemory& memory) override {
+        fVk->fFunctions.fUnmapMemory(fDevice, fAllocs[memory].memory);
+    }
+    void freeMemory(const skgpu::VulkanBackendMemory& memory) override {
+        auto it = fAllocs.find(memory);
+        if (it == fAllocs.end()) {
+            return;
+        }
+        fUsed -= it->second.size;
+        fVk->fFunctions.fFreeMemory(fDevice, it->second.memory, nullptr);
+        fAllocs.erase(it);
+    }
+    std::pair<uint64_t, uint64_t> totalAllocatedAndUsedMemory() const override { return {fUsed, fUsed}; }
+
+private:
+    struct Alloc {
+        VkDeviceMemory memory;
+        VkDeviceSize size;
+        bool mappable;
+    };
+    VkResult allocate(const VkMemoryRequirements& req, VkMemoryPropertyFlags want,
+                      skgpu::VulkanBackendMemory* memory) {
+        for (int pass = 0; pass < 2; pass++) {
+            for (uint32_t i = 0; i < fProps.memoryTypeCount; i++) {
+                VkMemoryPropertyFlags flags = fProps.memoryTypes[i].propertyFlags;
+                if (!(req.memoryTypeBits & (1u << i)) || (pass == 0 && (flags & want) != want)) {
+                    continue;
+                }
+                VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, i};
+                VkDeviceMemory m;
+                if (VkResult r = fVk->fFunctions.fAllocateMemory(fDevice, &info, nullptr, &m); r != VK_SUCCESS) {
+                    return r;
+                }
+                *memory = ++fNext;
+                fAllocs[*memory] = {m, req.size, (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0};
+                fUsed += req.size;
+                return VK_SUCCESS;
+            }
+        }
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    VkDevice fDevice;
+    sk_sp<const skgpu::VulkanInterface> fVk;
+    VkPhysicalDeviceMemoryProperties fProps;
+    std::map<skgpu::VulkanBackendMemory, Alloc> fAllocs;
+    skgpu::VulkanBackendMemory fNext = 0;
+    uint64_t fUsed = 0;
+};
+}  // namespace
+#endif
+
 using namespace skia_private;
 
 #define VK_CALL(X) GR_VK_CALL(this->vkInterface(), X)
@@ -196,6 +291,12 @@ std::unique_ptr<GrGpu> GrVkGpu::Make(const GrVkBackendContext& backendContext,
                                                                 mustUseCoherentHostVisibleMemory,
                                                                 /*=threadSafe=*/false);
     }
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    if (!memoryAllocator) {
+        memoryAllocator = sk_make_sp<XenosMemoryAllocator>(backendContext.fPhysicalDevice, backendContext.fDevice,
+                                                           interface);
+    }
+#endif
     if (!memoryAllocator) {
         SkDEBUGFAIL("No supplied vulkan memory allocator and unable to create one internally.");
         return nullptr;

@@ -62,7 +62,11 @@ gr_direct_context_t* gr_direct_context_make_gl_with_options(const gr_glinterface
 }
 
 gr_direct_context_t* gr_direct_context_make_vulkan(const gr_vk_backendcontext_t vkBackendContext) {
+#if defined(SK_VK_XENOS_CAPS)
+    return gr_direct_context_make_vulkan_with_options(vkBackendContext, nullptr);
+#else
     return SK_ONLY_VULKAN(ToGrDirectContext(GrDirectContext::MakeVulkan(AsGrVkBackendContext(&vkBackendContext)).release()), nullptr);
+#endif
 }
 
 gr_direct_context_t* gr_direct_context_make_vulkan_with_options(const gr_vk_backendcontext_t vkBackendContext, const gr_context_options_t* options) {
@@ -71,6 +75,10 @@ gr_direct_context_t* gr_direct_context_make_vulkan_with_options(const gr_vk_back
         if (options) {
             opts = AsGrContextOptions(options);
         })
+#if defined(SK_VK_XENOS_CAPS)
+    // xost can't compile the tessellation path renderer's shaders; SkiaSharp's options can't turn it off.
+    opts.fDisableTessellationPathRenderer = true;
+#endif
     return SK_ONLY_VULKAN(ToGrDirectContext(GrDirectContext::MakeVulkan(AsGrVkBackendContext(&vkBackendContext), opts).release()), nullptr);
 }
 
