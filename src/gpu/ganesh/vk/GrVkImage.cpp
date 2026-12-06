@@ -74,8 +74,10 @@ sk_sp<GrVkImage> GrVkImage::MakeTexture(GrVkGpu* gpu,
     if (renderable == GrRenderable::kYes) {
         usageFlags |= UsageFlags::kColorAttachment;
         vkUsageFlags |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+#if !defined(__XSDK__) && !defined(SK_VK_XENOS_CAPS)
         // We always make our render targets support being used as input attachments
         vkUsageFlags |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+#endif
     }
 
     return GrVkImage::Make(gpu,

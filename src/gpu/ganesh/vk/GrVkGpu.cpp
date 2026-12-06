@@ -1700,8 +1700,10 @@ bool GrVkGpu::createVkImageForBackendSurface(VkFormat vkFormat,
     }
     if (renderable == GrRenderable::kYes) {
         usageFlags |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+#if !defined(__XSDK__) && !defined(SK_VK_XENOS_CAPS)
         // We always make our render targets support being used as input attachments
         usageFlags |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+#endif
     }
 
     GrVkImage::ImageDesc imageDesc;

@@ -87,10 +87,14 @@ void GrVkResourceProvider::init() {
     fDescriptorSetManagers.emplace_back(dsm);
     SkASSERT(1 == fDescriptorSetManagers.size());
     fUniformDSHandle = GrVkDescriptorSetManager::Handle(0);
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    // xsdk: no input attachments in vulkan4xenon, so no layout for them; fInputDSHandle stays invalid.
+#else
     dsm = GrVkDescriptorSetManager::CreateInputManager(fGpu);
     fDescriptorSetManagers.emplace_back(dsm);
     SkASSERT(2 == fDescriptorSetManagers.size());
     fInputDSHandle = GrVkDescriptorSetManager::Handle(1);
+#endif
 }
 
 sk_sp<const GrVkPipeline> GrVkResourceProvider::makePipeline(
@@ -364,6 +368,12 @@ VkDescriptorSetLayout GrVkResourceProvider::getUniformDSLayout() const {
 }
 
 VkDescriptorSetLayout GrVkResourceProvider::getInputDSLayout() const {
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    // xsdk: none (init); a pipeline layout takes it only when the pipeline reads an input attachment, which none does.
+    if (!fInputDSHandle.isValid()) {
+        return VK_NULL_HANDLE;
+    }
+#endif
     SkASSERT(fInputDSHandle.isValid());
     return fDescriptorSetManagers[fInputDSHandle.toIndex()]->layout();
 }

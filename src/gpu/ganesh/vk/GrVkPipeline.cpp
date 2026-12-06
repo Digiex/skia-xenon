@@ -108,6 +108,10 @@ static void setup_vertex_input_state(
         vkAttrib.location = attribIndex++;  // for now assume location = attribIndex
         vkAttrib.binding = vertexBinding;
         vkAttrib.format = attrib_type_to_vkformat(attrib.cpuType());
+        // xsdk: unsigned shorts a shader reads as floats, as the text geometry processors do without integer support.
+        if (attrib.cpuType() == kUShort2_GrVertexAttribType && attrib.gpuType() == SkSLType::kFloat2) {
+            vkAttrib.format = VK_FORMAT_R16G16_USCALED;
+        }
         vkAttrib.offset = *attrib.offset();
     }
 
@@ -116,6 +120,10 @@ static void setup_vertex_input_state(
         vkAttrib.location = attribIndex++;  // for now assume location = attribIndex
         vkAttrib.binding = instanceBinding;
         vkAttrib.format = attrib_type_to_vkformat(attrib.cpuType());
+        // xsdk: unsigned shorts a shader reads as floats, as the text geometry processors do without integer support.
+        if (attrib.cpuType() == kUShort2_GrVertexAttribType && attrib.gpuType() == SkSLType::kFloat2) {
+            vkAttrib.format = VK_FORMAT_R16G16_USCALED;
+        }
         vkAttrib.offset = *attrib.offset();
     }
 

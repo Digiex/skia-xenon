@@ -224,6 +224,28 @@ const SkRuntimeEffect* GetLinearBlur1DEffect(int radius) {
         // The SkSL structure performs two kernel taps; if the kernel has an odd width the last
         // sample will be skipped with the current loop limit calculation.
         SkASSERT(kernelWidth % 2 == 0);
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+        // xsdk: xost lowers a loop only up to a uniform bound, so the kernel's taps are written out, as many as the
+        // loop would make.
+        SkString taps;
+        for (int i = 0; i < kernelWidth / 2; ++i) {
+            taps.appendf("s = offsetsAndKernel[%d];"
+                         "sum += s.y * child.eval(coord + s.x*dir);"
+                         "sum += s.w * child.eval(coord + s.z*dir);", i);
+        }
+        return SkMakeRuntimeEffect(SkRuntimeEffect::MakeForShader,
+                SkStringPrintf(
+                        "const int kMaxUniformKernelSize = %d / 2;"
+                        "uniform half4 offsetsAndKernel[kMaxUniformKernelSize];"
+                        "uniform half2 dir;"
+                        "uniform shader child;"
+                        "half4 main(float2 coord) {"
+                            "half4 sum = half4(0);"
+                            "half4 s;"
+                            "%s"
+                            "return sum;"
+                        "}", kMaxBlurSamples, taps.c_str()).c_str());
+#endif
         return SkMakeRuntimeEffect(SkRuntimeEffect::MakeForShader,
                 SkStringPrintf(
                         // The coefficients are always stored for the max radius to keep the
@@ -256,6 +278,33 @@ const SkRuntimeEffect* GetLinearBlur1DEffect(int radius) {
 const SkRuntimeEffect* GetBlur2DEffect(const SkISize& radii) {
     static const auto make2DEffect = [](int maxKernelSize) {
         SkASSERT(maxKernelSize % 4 == 0);
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+        // xsdk: unrolled, as the 1D kernel is.
+        SkString taps;
+        for (int i = 0; i < maxKernelSize / 4; ++i) {
+            taps.appendf("k = kernel[%d];"
+                         "o = offsets[%d];"
+                         "sum += k.x * child.eval(coord + o.xy);"
+                         "sum += k.y * child.eval(coord + o.zw);"
+                         "o = offsets[%d];"
+                         "sum += k.z * child.eval(coord + o.xy);"
+                         "sum += k.w * child.eval(coord + o.zw);", i, 2 * i, 2 * i + 1);
+        }
+        return SkMakeRuntimeEffect(SkRuntimeEffect::MakeForShader,
+                SkStringPrintf(
+                        "const int kMaxUniformKernelSize = %d / 4;"
+                        "const int kMaxUniformOFfsetsSize = 2*kMaxUniformKernelSize;"
+                        "uniform half4 kernel[kMaxUniformKernelSize];"
+                        "uniform half4 offsets[kMaxUniformOFfsetsSize];"
+                        "uniform shader child;"
+                        "half4 main(float2 coord) {"
+                            "half4 sum = half4(0);"
+                            "half4 k;"
+                            "half4 o;"
+                            "%s"
+                            "return sum;"
+                        "}", kMaxBlurSamples, taps.c_str()).c_str());
+#endif
         return SkMakeRuntimeEffect(SkRuntimeEffect::MakeForShader,
                 SkStringPrintf(
                         // The coefficients are always stored for the max radius to keep the

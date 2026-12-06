@@ -2806,8 +2806,17 @@ SpvId SPIRVCodeGenerator::writeVariableReference(const VariableReference& ref, O
             SpvId rtFlipY = this->writeSwizzle(*rtFlip, {SwizzleComponent::Y}, out);
             SpvId deviceCoordX  = this->writeSwizzle(*deviceCoord, {SwizzleComponent::X}, out);
             SpvId deviceCoordY  = this->writeSwizzle(*deviceCoord, {SwizzleComponent::Y}, out);
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+            // xsdk: xost has no depth for gl_FragCoord.zw (the pixel parameters hold only x and y), and refuses a
+            // shader reading them; Ganesh reads only xy, but for the coverage of quads drawn in perspective
+            // (QuadPerEdgeAA.cpp, sk_FragCoord.w), which then takes w as 1. Four scalars, as xost takes no vector
+            // constant among a construct's parts.
+            SpvId deviceCoordZ = this->writeLiteral(0.0, *fContext.fTypes.fFloat);
+            SpvId deviceCoordW = this->writeLiteral(1.0, *fContext.fTypes.fFloat);
+#else
             SpvId deviceCoordZW = this->writeSwizzle(*deviceCoord, {SwizzleComponent::Z,
                                                                     SwizzleComponent::W}, out);
+#endif
             // Compute `flippedY = u_RTFlip.y * $device_FragCoords.y`.
             SpvId flippedY = this->writeBinaryExpression(
                                      *fContext.fTypes.fFloat, rtFlipY, OperatorKind::STAR,
@@ -2821,9 +2830,15 @@ SpvId SPIRVCodeGenerator::writeVariableReference(const VariableReference& ref, O
                                *fContext.fTypes.fFloat, out);
 
             // Return `float4(deviceCoord.x, flippedY, deviceCoord.zw)`.
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+            return this->writeOpCompositeConstruct(*fContext.fTypes.fFloat4,
+                                                   {deviceCoordX, flippedY, deviceCoordZ, deviceCoordW},
+                                                   out);
+#else
             return this->writeOpCompositeConstruct(*fContext.fTypes.fFloat4,
                                                    {deviceCoordX, flippedY, deviceCoordZW},
                                                    out);
+#endif
         }
         case SK_CLOCKWISE_BUILTIN: {
             if (fProgram.fConfig->fSettings.fForceNoRTFlip) {

@@ -747,7 +747,13 @@ void GrVkCaps::initShaderCaps(const VkPhysicalDeviceProperties& properties,
 
     shaderCaps->fDualSourceBlendingSupport = features.features.dualSrcBlend;
 
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    // xsdk: vulkan4xenon's shaders go through xost, which has no bitwise operations and converts no unsigned integers;
+    // without integers the text geometry processors read their coordinates as float2 (GrVkPipeline gives USCALED).
+    shaderCaps->fIntegerSupport = false;
+#else
     shaderCaps->fIntegerSupport = true;
+#endif
     shaderCaps->fNonsquareMatrixSupport = true;
     shaderCaps->fInverseHyperbolicSupport = true;
     shaderCaps->fVertexIDSupport = true;
@@ -1997,8 +2003,13 @@ GrProgramDesc GrVkCaps::makeDesc(GrRenderTarget* rt,
 }
 
 GrInternalSurfaceFlags GrVkCaps::getExtraSurfaceFlagsForDeferredRT() const {
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    // xsdk: no input attachments in vulkan4xenon (GrVkGpu.cpp, GrVkImage.cpp).
+    return GrInternalSurfaceFlags::kNone;
+#else
     // We always create vulkan RT with the input attachment flag;
     return GrInternalSurfaceFlags::kVkRTSupportsInputAttachment;
+#endif
 }
 
 VkShaderStageFlags GrVkCaps::getPushConstantStageFlags() const {
