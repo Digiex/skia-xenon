@@ -604,50 +604,85 @@ void SkRasterPipelineBlitter::blitMask(const SkMask& mask, const SkIRect& clip) 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 
 #include "xsdk/thread.h"
 
 // xsdk: the band pool. A worker sits on each of Xenon's hardware threads but the first caller's, waiting on its own
-// semaphore; the caller hands each worker a band, draws the first band itself, and waits for the workers' posts. A
-// band has at least kMinBandPixels pixels and kMinBandRows rows, so a hand-off (a kernel semaphore each way) is never
-// most of a band's time.
+// semaphore. The caller wakes the idle workers it has bands for, and the workers and the caller then take chunks of
+// rows from a shared counter until none are left, so a thread slowed by other work (its core's other hardware thread
+// busy) takes fewer. The caller waits for the chunks, not the workers: a worker whose hardware thread is busy with
+// another thread of its priority may not run for one of the kernel's 20 ms turns, and by then it finds nothing to do.
+// A band has at least kMinBandPixels pixels and kMinBandRows rows, so a hand-off (a kernel semaphore each way) is never
+// most of a band's time; a chunk is a quarter of a band or less.
+//
+// The workers stay at the default priority: at +2 the bench's full-window gradient took 63 ms a frame, not 27.
 namespace {
-constexpr int64_t kMinBandPixels = 16384;
-constexpr int     kMinBandRows   = 4;
+constexpr int64_t  kMinBandPixels = 16384;
+constexpr int      kMinBandRows   = 4;
+constexpr int      kMinChunkRows  = 2;
+constexpr uint32_t kIndexMask     = 0xffff;
+constexpr uint32_t kNoJob         = 0x8000;  // chunks 0, so every index is past the end
 
-struct Band {
+// XSDK_BAND_CHUNKS in the environment when the pool starts: chunks per thread (default 4).
+int gChunksPerThread = 4;
+
+struct BandJob {
     void (*fn)(void*, int, int);
     void* ctx;
     int   y, h;
+    // The job's chunk count in the high 16 bits and the next chunk to take in the low 16, in one word so that a worker
+    // waking late, after its job, can't take a chunk of the next job before that job is written.
+    std::atomic<uint32_t> state{kNoJob};
+    std::atomic<int>      finished{0};
 };
 
 struct BandPool {
     int               workers = 0;
     pthread_t         threads[XSDK_HARDWARE_THREADS];
     sem_t             go[XSDK_HARDWARE_THREADS];
-    Band              bands[XSDK_HARDWARE_THREADS];
+    std::atomic<bool> asleep[XSDK_HARDWARE_THREADS];  // no wake-up pending: the next job posts its semaphore
     sem_t             done;
+    BandJob           job;
     std::atomic<bool> busy{false};
 };
 
 BandPool*      gBandPool;
 pthread_once_t gBandPoolOnce = PTHREAD_ONCE_INIT;
 
+// Runs chunks until none are left. Returns whether this thread finished the job's last chunk.
+bool run_chunks(BandJob* job) {
+    bool last = false;
+    for (;;) {
+        uint32_t s = job->state.fetch_add(1, std::memory_order_acq_rel);
+        int i = (int)(s & kIndexMask), chunks = (int)(s >> 16);
+        if (i >= chunks) {
+            return last;
+        }
+        int from = job->y + (int)((int64_t)job->h * i / chunks);
+        int to   = job->y + (int)((int64_t)job->h * (i + 1) / chunks);
+        job->fn(job->ctx, from, to - from);
+        last = job->finished.fetch_add(1, std::memory_order_acq_rel) + 1 == chunks;
+    }
+}
+
 void* band_worker(void* arg) {
     BandPool* pool = gBandPool;
     int i = (int)(intptr_t)arg;
     for (;;) {
         sem_wait(&pool->go[i]);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        Band b = pool->bands[i];
-        b.fn(b.ctx, b.y, b.h);
-        std::atomic_thread_fence(std::memory_order_release);
-        sem_post(&pool->done);
+        pool->asleep[i].store(true, std::memory_order_release);
+        if (run_chunks(&pool->job)) {
+            sem_post(&pool->done);
+        }
     }
     return nullptr;
 }
 
 void make_band_pool() {
+    if (const char* text = getenv("XSDK_BAND_CHUNKS"); text && *text) {
+        gChunksPerThread = std::clamp(atoi(text), 1, 16);
+    }
     BandPool* pool = new BandPool;
     sem_init(&pool->done, 0, 0);
     gBandPool = pool;
@@ -658,6 +693,7 @@ void make_band_pool() {
         }
         int i = pool->workers;
         sem_init(&pool->go[i], 0, 0);
+        pool->asleep[i].store(true, std::memory_order_relaxed);
         if (pthread_create(&pool->threads[i], nullptr, band_worker, (void*)(intptr_t)i) != 0) {
             sem_destroy(&pool->go[i]);
             break;
@@ -680,22 +716,24 @@ void SkXsdkParallelRows(int y, int h, int w, void (*fn)(void*, int, int), void* 
         return;
     }
     BandPool* pool = gBandPool;
-    int n = (int)bands, rows = h / n, extra = h % n;
-    int first = rows + (extra > 0), next = y + first;
-    for (int i = 1; i < n; i++) {
-        int bh = rows + (i < extra);
-        pool->bands[i - 1] = {fn, ctx, next, bh};
-        next += bh;
+    BandJob&  job  = pool->job;
+    int chunks = std::max<int>((int)bands, std::min<int>((int)bands * gChunksPerThread, h / kMinChunkRows));
+    job.fn  = fn;
+    job.ctx = ctx;
+    job.y   = y;
+    job.h   = h;
+    job.finished.store(0, std::memory_order_relaxed);
+    job.state.store((uint32_t)chunks << 16, std::memory_order_release);
+    // Wake the idle workers, the first bands - 1 of them; one still awake from an earlier job joins this one by itself.
+    for (int i = 0; i < pool->workers && i < bands - 1; i++) {
+        if (pool->asleep[i].exchange(false, std::memory_order_acq_rel)) {
+            sem_post(&pool->go[i]);
+        }
     }
-    std::atomic_thread_fence(std::memory_order_release);
-    for (int i = 1; i < n; i++) {
-        sem_post(&pool->go[i - 1]);
-    }
-    fn(ctx, y, first);
-    for (int i = 1; i < n; i++) {
+    if (!run_chunks(&job)) {
         sem_wait(&pool->done);
     }
-    std::atomic_thread_fence(std::memory_order_acquire);
+    job.state.store(kNoJob, std::memory_order_release);
     pool->busy.store(false, std::memory_order_release);
 }
 #endif
