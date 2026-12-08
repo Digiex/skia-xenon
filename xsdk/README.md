@@ -10,7 +10,10 @@ This folder holds the console's build of it and its checks.
 
 ## Building
 
-In WSL (or Linux), with xsdk checked out and built at `~/xsdk` and its GCC at `~/xsdk-gcc`:
+In WSL (or Linux), with xsdk checked out and built at `~/xsdk` and its GCC at `~/xsdk-gcc`. Use the `adk` branch of
+[jessenic/xsdk](https://github.com/jessenic/xsdk/tree/adk), xenosworks/xsdk's `main` with its open pull requests merged
+(xost's fixes for Skia's shaders among them); the GPU checks build against vulkan4xenon from the `adk` branch of
+[jessenic/vulkan4xenon](https://github.com/jessenic/vulkan4xenon/tree/adk), the same for vulkan4xenon:
 
 ```sh
 git clone -b xenon https://github.com/Digiex/skia-xenon.git ~/build/skia-xenon
