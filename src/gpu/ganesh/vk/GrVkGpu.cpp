@@ -56,10 +56,16 @@
 #include <utility>
 
 #if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+#include <cstdlib>
+#include <cstring>
 #include <map>
 namespace {
 // Without VMA (vma is off for the console) Skia makes no allocator of its own, and SkiaSharp hands it none. This one
 // gives each image and buffer a VkDeviceMemory of its own, which is how vulkan4xenon hands memory out anyway.
+// Set while GrVkGpu's cached staging manager makes a buffer, which XenosMemoryAllocator then puts in cached memory.
+// Ganesh makes its buffers on its context's thread, and the flag is up only across that one call.
+bool gXenosCachedTransfer = false;
+
 class XenosMemoryAllocator : public skgpu::VulkanMemoryAllocator {
 public:
     XenosMemoryAllocator(VkPhysicalDevice phys, VkDevice device, sk_sp<const skgpu::VulkanInterface> vk)
@@ -82,6 +88,10 @@ public:
         VkMemoryPropertyFlags want = usage == BufferUsage::kGpuOnly
                 ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
                 : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        // vulkan4xenon offers its cached type to buffers only copied to and from; the first pass takes it if asked.
+        if (usage == BufferUsage::kTransfersFromCpuToGpu && gXenosCachedTransfer) {
+            want |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        }
         VkResult r = this->allocate(req, want, memory);
         if (r == VK_SUCCESS) {
             r = fVk->fFunctions.fBindBufferMemory(fDevice, buffer, fAllocs[*memory].memory, 0);
@@ -129,8 +139,10 @@ private:
                 }
                 VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, i};
                 VkDeviceMemory m;
-                if (VkResult r = fVk->fFunctions.fAllocateMemory(fDevice, &info, nullptr, &m); r != VK_SUCCESS) {
-                    return r;
+                // A type that fails, as vulkan4xenon's cached memory does when the C heap is short, leaves the
+                // others to try: the second pass takes write-combined memory first.
+                if (fVk->fFunctions.fAllocateMemory(fDevice, &info, nullptr, &m) != VK_SUCCESS) {
+                    continue;
                 }
                 *memory = ++fNext;
                 fAllocs[*memory] = {m, req.size, (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0};
@@ -335,6 +347,9 @@ GrVkGpu::GrVkGpu(GrDirectContext* direct,
         , fQueueIndex(backendContext.fGraphicsQueueIndex)
         , fResourceProvider(this)
         , fStagingBufferManager(this)
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+        , fCachedStagingBufferManager(this, kStream_GrAccessPattern)
+#endif
         , fDisconnected(false)
         , fProtectedContext(backendContext.fProtectedContext) {
     SkASSERT(!backendContext.fOwnsInstanceAndDevice);
@@ -380,6 +395,9 @@ void GrVkGpu::destroyResources() {
     fSemaphoresToSignal.clear();
 
     fStagingBufferManager.reset();
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    fCachedStagingBufferManager.reset();
+#endif
 
     fMSAALoadManager.destroyResources(this);
 
@@ -1047,6 +1065,81 @@ static size_t fill_in_compressed_regions(GrStagingBufferManager* stagingBufferMa
     return bufferSize;
 }
 
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+// Where an upload's staging goes on xsdk. vulkan4xenon draws an upload on the GPU from its write-combined memory where
+// it can (its command_buffer.c, drawn_upload): the first level of an 8_8_8_8 image larger than 16x16, from a 4 KB
+// aligned offset whose rows are as long as xsdk lays a linear texture's out (64 texels at a time for 4 bytes a texel),
+// into a rectangle starting on an 8-texel grid and ending on it or at the image's edge. Every other upload its CPU
+// copies at replay, and the CPU reads write-combined memory at about 21 MB/s (xsdk's docs/HARDWARE.md), cached memory
+// as fast as it tiles. So an upload the GPU will draw is staged in write-combined memory, 4 KB aligned, and every
+// other in cached memory. On the console (2026-12-08, xsdk/README.md, Uploads): the Xbox 360 ADK's VideoApp's 854x480
+// planes took Skia's flush from about 42 to 4 ms a frame, the same clip as BGRA from 59 to 4 ms, and a 1280x720 BGRA
+// clip, drawn, from 5.1 to 3.8 ms, where staging it in cached memory took 8.5. env:SKIA_XENOS_STAGING picks
+// otherwise, for comparisons: "wc" stages every upload in write-combined memory as before, with Skia's own alignment,
+// and "cached" every upload in cached memory.
+namespace {
+enum class XenosStaging { kSplit, kWriteCombined, kCached };
+XenosStaging xenos_staging() {
+    static const XenosStaging staging = [] {
+        const char* value = getenv("SKIA_XENOS_STAGING");
+        if (value && !strcmp(value, "wc")) {
+            return XenosStaging::kWriteCombined;
+        }
+        if (value && !strcmp(value, "cached")) {
+            return XenosStaging::kCached;
+        }
+        return XenosStaging::kSplit;
+    }();
+    return staging;
+}
+
+constexpr int kXenosGrid = 8;           // xsdk's XSDK_RESOLVE_ALIGNMENT
+constexpr int kXenosPackedSide = 16;    // vulkan4xenon's V4X_PACKED_SIDE
+constexpr int kXenosLinearRow = 64;     // texels of 4 bytes in xsdk's 256-byte linear row alignment
+constexpr size_t kXenosFetchAlignment = 4096;
+
+bool xenos_grid_span(int first, int size, int edge) {
+    int end = first + size;
+    return first >= 0 && size > 0 && end <= edge && first % kXenosGrid == 0 && (end % kXenosGrid == 0 || end == edge);
+}
+
+// Whether vulkan4xenon will draw an upload of rect, rows tight, into the image on the GPU, given a 4 KB aligned
+// offset. Its other conditions (a tiled 2D texture, EDRAM room for the image as a target) hold for Skia's images.
+bool xenos_drawn_upload(const GrVkImage* image, SkIRect rect, int mipLevelCount) {
+    VkFormat format = image->imageFormat();
+    return (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM) && mipLevelCount == 1 &&
+           image->width() > kXenosPackedSide && image->height() > kXenosPackedSide &&
+           rect.width() % kXenosLinearRow == 0 && xenos_grid_span(rect.left(), rect.width(), image->width()) &&
+           xenos_grid_span(rect.top(), rect.height(), image->height());
+}
+}  // namespace
+
+// A slice for an upload of rect into image, from the manager and at the alignment the policy above picks.
+GrStagingBufferManager::Slice GrVkGpu::xenosStagingSlice(const GrVkImage* image, SkIRect rect, int mipLevelCount,
+                                                         size_t size, size_t alignment) {
+    bool cached;
+    switch (xenos_staging()) {
+        case XenosStaging::kWriteCombined:
+            cached = false;
+            break;
+        case XenosStaging::kCached:
+            cached = true;
+            break;
+        case XenosStaging::kSplit:
+            cached = !xenos_drawn_upload(image, rect, mipLevelCount);
+            if (!cached) {
+                alignment = std::max(alignment, kXenosFetchAlignment);
+            }
+            break;
+    }
+    GrStagingBufferManager* manager = cached ? &fCachedStagingBufferManager : &fStagingBufferManager;
+    gXenosCachedTransfer = cached;
+    GrStagingBufferManager::Slice slice = manager->allocateStagingBufferSlice(size, alignment);
+    gXenosCachedTransfer = false;
+    return slice;
+}
+#endif
+
 bool GrVkGpu::uploadTexDataOptimal(GrVkImage* texImage,
                                    SkIRect rect,
                                    GrColorType dataColorType,
@@ -1099,8 +1192,13 @@ bool GrVkGpu::uploadTexDataOptimal(GrVkImage* texImage,
         case 2:     alignment *= 2; break;   // alignment is a multiple of 2 but not 4.
         default:    alignment *= 4; break;   // alignment is not a multiple of 2.
     }
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    GrStagingBufferManager::Slice slice =
+            this->xenosStagingSlice(texImage, rect, mipLevelCount, combinedBufferSize, alignment);
+#else
     GrStagingBufferManager::Slice slice =
             fStagingBufferManager.allocateStagingBufferSlice(combinedBufferSize, alignment);
+#endif
     if (!slice.fBuffer) {
         return false;
     }
@@ -2347,6 +2445,10 @@ void GrVkGpu::takeOwnershipOfBuffer(sk_sp<GrGpuBuffer> buffer) {
 }
 
 bool GrVkGpu::onSubmitToGpu(GrSyncCpu sync) {
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    // GrGpu::submitToGpu has just detached the other manager's.
+    fCachedStagingBufferManager.detachBuffers();
+#endif
     if (sync == GrSyncCpu::kYes) {
         return this->submitCommandBuffer(kForce_SyncQueue);
     } else {

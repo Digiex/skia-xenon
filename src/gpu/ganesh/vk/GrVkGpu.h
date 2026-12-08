@@ -416,6 +416,13 @@ private:
     // Created by GrVkGpu
     GrVkResourceProvider                                  fResourceProvider;
     GrStagingBufferManager                                fStagingBufferManager;
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    // xsdk: staging in vulkan4xenon's cached memory, for the uploads it copies on the CPU (GrVkGpu.cpp,
+    // xenosStagingSlice).
+    GrStagingBufferManager                                fCachedStagingBufferManager;
+    GrStagingBufferManager::Slice xenosStagingSlice(const GrVkImage* image, SkIRect rect, int mipLevelCount,
+                                                    size_t size, size_t alignment);
+#endif
 
     GrVkMSAALoadManager                                   fMSAALoadManager;
 

@@ -33,7 +33,7 @@ GrStagingBufferManager::Slice GrStagingBufferManager::allocateStagingBufferSlice
         sk_sp<GrGpuBuffer> newBuffer = resourceProvider->createBuffer(
                 bufferSize,
                 GrGpuBufferType::kXferCpuToGpu,
-                kDynamic_GrAccessPattern,
+                fAccessPattern,
                 GrResourceProvider::ZeroInit::kNo);
         if (!newBuffer) {
             return {}; // invalid slice

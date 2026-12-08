@@ -16,7 +16,11 @@ class GrGpu;
 
 class GrStagingBufferManager {
 public:
-    GrStagingBufferManager(GrGpu* gpu) : fGpu(gpu) {}
+    // accessPattern is the one its buffers are made with. Dynamic buffers are recycled through the resource cache by
+    // size and type alone; a manager whose buffers must come from memory of their own (xsdk: GrVkGpu's cached staging)
+    // takes kStream, which isn't.
+    GrStagingBufferManager(GrGpu* gpu, GrAccessPattern accessPattern = kDynamic_GrAccessPattern)
+            : fGpu(gpu), fAccessPattern(accessPattern) {}
 
     struct Slice {
         Slice() {}
@@ -60,6 +64,7 @@ private:
 
     std::vector<StagingBuffer> fBuffers;
     GrGpu* fGpu;
+    GrAccessPattern fAccessPattern;
 };
 
 #endif

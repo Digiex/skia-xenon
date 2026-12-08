@@ -41,6 +41,35 @@ commit they were built from, which dotnet-runtime-xenon's `link_check.sh` compar
   the chunks per thread (default 2). A pipeline joins in only when `SkRasterPipeline::isThreadSafe()` says none of
   its stages writes its context; a new stage that does must be added to its list.
 
+## Uploads
+
+Ganesh on vulkan4xenon stages each texture upload in a buffer, and where that buffer sits decides the upload's speed
+(`src/gpu/ganesh/vk/GrVkGpu.cpp`, `xenosStagingSlice`):
+- **Drawn by the GPU:** vulkan4xenon draws an upload from its write-combined memory when it can: the first level of
+  an 8888 image larger than 16x16, from a 4 KB aligned offset, rows of a multiple of 64 texels (xsdk's linear row),
+  into a rectangle on an 8-texel grid. Those uploads are staged there, 4 KB aligned: with Skia's own alignment (4
+  bytes) only an upload at the start of a staging buffer was drawn.
+- **Copied by the CPU:** every other upload (other formats, other widths, mipmapped) vulkan4xenon copies on
+  the CPU when it replays the command buffer. The CPU reads write-combined memory at about 21 MB/s, so those are staged
+  in vulkan4xenon's cached memory instead, through a second staging manager whose buffers are made with
+  `kStream_GrAccessPattern` (dynamic buffers are recycled by size and type alone, which would mix the two memories).
+  The memory allocator (`XenosMemoryAllocator`, there, as VMA is off) asks for `HOST_CACHED` while that manager makes
+  a buffer, and falls back to write-combined memory if the cached allocation fails.
+- **For comparisons:** `env:SKIA_XENOS_STAGING=wc` in a .NET title's `app.txt` stages every upload in write-combined
+  memory with Skia's own alignment, as before; `cached` stages every upload in cached memory.
+
+On the devkit (2026-12-08, one host with the switch, Skia built with the old `~/xsdk-gcc-cmpdi` GCC; the Xbox 360
+ADK's VideoApp and AvaloniaBench; before -> after):
+- VideoApp's 854x480 clip as three Gray8 planes: Skia's flush 42.8 and 41.6 ms a frame -> 4.2 and 3.5 ms; frames
+  presented in 2 s of play 41-42 -> 117-118. vulkan4xenon's profile: the copies took 24 ms a present, and all
+  of the 347 KB a present uploaded came from write-combined memory; after, none did.
+- The same clip as one BGRA bitmap (854 texels a row, never drawn): 59.6 and 58.6 ms -> 3.6 ms.
+- A 1280x720 BGRA clip (drawn by the GPU before and after): 5.1 ms -> 3.8 ms. Staging it in cached memory instead took
+  8.5 ms: the GPU's draw beats the CPU's copy where it can draw, so 8888 uploads aren't all moved.
+- AvaloniaBench: no scene slower; the covers' scenes faster, grid 44.4 -> 49.5 fps (95th percentile 68.6 -> 37.2
+  ms), tiles 53.3 -> 55.6 fps (29.4 -> 21.4 ms), pages 53.6 -> 54.4, hub 55.9 -> 56.6. The static scene's last frame
+  is the same to the byte.
+
 ## Checks
 
 - **`blur_divcheck.c`** (any C compiler on the PC) checks the VMX blur loop's float divide against Skia's integer
