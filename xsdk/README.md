@@ -70,6 +70,11 @@ ADK's VideoApp and AvaloniaBench; before -> after):
   ms), tiles 53.3 -> 55.6 fps (29.4 -> 21.4 ms), pages 53.6 -> 54.4, hub 55.9 -> 56.6. The static scene's last frame
   is the same to the byte.
 
+A cached staging buffer is a heap block (`memalign`), so a slice must never run past it. Ganesh's
+`GrStagingBufferManager` tested a slice's fit as `size - offset` after rounding the offset up to the alignment, which
+wraps when the rounded offset is past the end; the slice then went over the heap after the buffer (Silverdash's Blades
+shell crashed in newlib's `free()`). The offset is tested first now.
+
 ## Checks
 
 - **`blur_divcheck.c`** (any C compiler on the PC) checks the VMX blur loop's float divide against Skia's integer
