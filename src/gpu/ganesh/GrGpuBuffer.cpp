@@ -88,7 +88,21 @@ void GrGpuBuffer::ComputeScratchKeyForDynamicBuffer(size_t size,
     }
 }
 
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+void GrGpuBuffer::ComputeScratchKeyForXenosCachedTransfer(size_t size, skgpu::ScratchKey* key) {
+    static const skgpu::ScratchKey::ResourceType kType = skgpu::ScratchKey::GenerateResourceType();
+    skgpu::ScratchKey::Builder builder(key, kType, 1);
+    builder[0] = SkToU32(size);
+}
+#endif
+
 void GrGpuBuffer::computeScratchKey(skgpu::ScratchKey* key) const {
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    if (kStream_GrAccessPattern == fAccessPattern && GrGpuBufferType::kXferCpuToGpu == fIntendedType) {
+        ComputeScratchKeyForXenosCachedTransfer(fSizeInBytes, key);
+        return;
+    }
+#endif
     if (SkIsPow2(fSizeInBytes) && kDynamic_GrAccessPattern == fAccessPattern) {
         ComputeScratchKeyForDynamicBuffer(fSizeInBytes, fIntendedType, key);
     }

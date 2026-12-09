@@ -20,6 +20,11 @@ public:
      * "static" and "stream" patterns are disqualified by nature from being cached and reused.)
      */
     static void ComputeScratchKeyForDynamicBuffer(size_t size, GrGpuBufferType, skgpu::ScratchKey*);
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    // A cached staging buffer's (kStream, kXferCpuToGpu): recycled like a dynamic one, but under a key of its own, so
+    // a cached buffer never stands in for a write-combined one or the other way round.
+    static void ComputeScratchKeyForXenosCachedTransfer(size_t size, skgpu::ScratchKey*);
+#endif
 
     GrAccessPattern accessPattern() const { return fAccessPattern; }
 

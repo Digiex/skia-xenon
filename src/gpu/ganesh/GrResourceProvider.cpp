@@ -631,6 +631,30 @@ sk_sp<GrGpuBuffer> GrResourceProvider::createBuffer(size_t size,
     if (this->isAbandoned()) {
         return nullptr;
     }
+#if defined(__XSDK__) || defined(SK_VK_XENOS_CAPS)
+    // The console's cached staging buffers (GrVkGpu::xenosStagingSlice) are heap blocks: made new each flush at the
+    // size asked, a video's frames took and gave back a block of hundreds of KB each, and odd sizes fragmented the
+    // heap. Binned as the dynamic buffers are below and recycled under their own key, they're made once.
+    if (kStream_GrAccessPattern == accessPattern && GrGpuBufferType::kXferCpuToGpu == intendedType) {
+        static const size_t kMinSize = 1 << 16;
+        size_t allocSize = GrNextSizePow2(std::max(size, kMinSize));
+        if (allocSize - (allocSize >> 2) >= size) {
+            allocSize -= allocSize >> 2;
+        }
+        skgpu::ScratchKey key;
+        GrGpuBuffer::ComputeScratchKeyForXenosCachedTransfer(allocSize, &key);
+        auto buffer = sk_sp<GrGpuBuffer>(
+                static_cast<GrGpuBuffer*>(this->cache()->findAndRefScratchResource(key)));
+        if (!buffer) {
+            buffer = this->gpu()->createBuffer(allocSize, intendedType, accessPattern);
+        }
+        if (buffer && zeroInit == ZeroInit::kYes && !this->caps()->buffersAreInitiallyZero() &&
+            !buffer->clearToZero()) {
+            return nullptr;
+        }
+        return buffer;
+    }
+#endif
     if (kDynamic_GrAccessPattern != accessPattern) {
         if (this->caps()->buffersAreInitiallyZero()) {
             zeroInit = ZeroInit::kNo;

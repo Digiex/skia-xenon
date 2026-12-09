@@ -46,15 +46,20 @@ commit they were built from, which dotnet-runtime-xenon's `link_check.sh` compar
 Ganesh on vulkan4xenon stages each texture upload in a buffer, and where that buffer sits decides the upload's speed
 (`src/gpu/ganesh/vk/GrVkGpu.cpp`, `xenosStagingSlice`):
 - **Drawn by the GPU:** vulkan4xenon draws an upload from its write-combined memory when it can: the first level of
-  an 8888 image larger than 16x16, from a 4 KB aligned offset, rows of a multiple of 64 texels (xsdk's linear row),
-  into a rectangle on an 8-texel grid. Those uploads are staged there, 4 KB aligned: with Skia's own alignment (4
-  bytes) only an upload at the start of a staging buffer was drawn.
-- **Copied by the CPU:** every other upload (other formats, other widths, mipmapped) vulkan4xenon copies on
+  an 8888 or R8 image larger than 16x16 whose 8888 target fits eDRAM, from a 4 KB aligned offset, rows as long as
+  xsdk lays a linear texture's out (32 texels, then 256 bytes, at a time), into a rectangle on an 8-texel grid. Those
+  uploads are staged there, 4 KB aligned: with Skia's own alignment (4 bytes) only an upload at the start of a staging
+  buffer was drawn. Rows of other lengths are padded out to xsdk's in the staging buffer, and R8 drawn, from 64 KB up:
+  a draw sets a target and resolves, so a glyph atlas's small updates stay on the CPU.
+- **Copied by the CPU:** every other upload (other formats, small ones, mipmapped) vulkan4xenon copies on
   the CPU when it replays the command buffer. The CPU reads write-combined memory at about 21 MB/s, so those are staged
   in vulkan4xenon's cached memory instead, through a second staging manager whose buffers are made with
   `kStream_GrAccessPattern` (dynamic buffers are recycled by size and type alone, which would mix the two memories).
   The memory allocator (`XenosMemoryAllocator`, there, as VMA is off) asks for `HOST_CACHED` while that manager makes
-  a buffer, and falls back to write-combined memory if the cached allocation fails.
+  a buffer, and falls back to write-combined memory if the cached allocation fails. Ganesh recycles only dynamic
+  buffers, so these were made and freed every frame (1.3 a present, 244 KB, in VideoApp): a stream transfer buffer
+  now takes a scratch key of its own, its size rounded up to a power of two or three quarters of one, 64 KB at least,
+  and is recycled.
 - **For comparisons:** `env:SKIA_XENOS_STAGING=wc` in a .NET title's `app.txt` stages every upload in write-combined
   memory with Skia's own alignment, as before; `cached` stages every upload in cached memory.
 
@@ -69,6 +74,11 @@ ADK's VideoApp and AvaloniaBench; before -> after):
 - AvaloniaBench: no scene slower; the covers' scenes faster, grid 44.4 -> 49.5 fps (95th percentile 68.6 -> 37.2
   ms), tiles 53.3 -> 55.6 fps (29.4 -> 21.4 ms), pages 53.6 -> 54.4, hub 55.9 -> 56.6. The static scene's last frame
   is the same to the byte.
+
+Again on the devkit (2026-12-09), recycled stream buffers, R8 and padded rows drawn, and vulkan4xenon's partial-row
+uploads no longer read back (before -> after, Skia's flush a frame): VideoApp's Gray8 planes 3.3-4.4 ms -> 0.9-1.0
+ms; the 854-wide BGRA clip, now drawn, 3.7 -> 0.9 ms; the 1280x720 BGRA clip 3.1 -> 2.0 ms. AvaloniaBench's scenes
+within a frame or two of before, none slower, the static scene's last frame the same to the byte (in Xenia).
 
 A cached staging buffer is a heap block (`memalign`), so a slice must never run past it. Ganesh's
 `GrStagingBufferManager` tested a slice's fit as `size - offset` after rounding the offset up to the alignment, which

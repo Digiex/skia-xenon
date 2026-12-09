@@ -421,7 +421,7 @@ private:
     // xenosStagingSlice).
     GrStagingBufferManager                                fCachedStagingBufferManager;
     GrStagingBufferManager::Slice xenosStagingSlice(const GrVkImage* image, SkIRect rect, int mipLevelCount,
-                                                    size_t size, size_t alignment);
+                                                    size_t bpp, size_t size, size_t alignment, int* row);
 #endif
 
     GrVkMSAALoadManager                                   fMSAALoadManager;
