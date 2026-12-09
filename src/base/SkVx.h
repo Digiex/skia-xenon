@@ -108,6 +108,20 @@ struct alignas(N*sizeof(T)) Vec {
         // Note: Calling sk_unaligned_store produces slightly worse code here, for some reason
         memcpy(ptr, this, sizeof(Vec));
     }
+#if defined(__XSDK__)
+    // xsdk builds with -mstrict-align, so a memcpy through a void* copies a byte at a time: 16 loads and 16 stores
+    // for a float4. A T* is aligned for T, so from one each lane moves as one T.
+    SKVX_ALWAYS_INLINE static Vec Load(const T* ptr) {
+        Vec v;
+        v.lo = Vec<N/2,T>::Load(ptr);
+        v.hi = Vec<N/2,T>::Load(ptr + N/2);
+        return v;
+    }
+    SKVX_ALWAYS_INLINE void store(T* ptr) const {
+        this->lo.store(ptr);
+        this->hi.store(ptr + N/2);
+    }
+#endif
 
     Vec<N/2,T> lo, hi;
 };
@@ -143,6 +157,19 @@ struct alignas(4*sizeof(T)) Vec<4,T> {
     SKVX_ALWAYS_INLINE void store(void* ptr) const {
         memcpy(ptr, this, sizeof(Vec));
     }
+#if defined(__XSDK__)
+    // As Vec<N,T>'s: a T* is aligned for T.
+    SKVX_ALWAYS_INLINE static Vec Load(const T* ptr) {
+        Vec v;
+        v.lo = Vec<2,T>::Load(ptr);
+        v.hi = Vec<2,T>::Load(ptr + 2);
+        return v;
+    }
+    SKVX_ALWAYS_INLINE void store(T* ptr) const {
+        this->lo.store(ptr);
+        this->hi.store(ptr + 2);
+    }
+#endif
 
     SKVX_ALWAYS_INLINE Vec<2,T>& xy() { return lo; }
     SKVX_ALWAYS_INLINE Vec<2,T>& zw() { return hi; }
@@ -191,6 +218,19 @@ struct alignas(2*sizeof(T)) Vec<2,T> {
     SKVX_ALWAYS_INLINE void store(void* ptr) const {
         memcpy(ptr, this, sizeof(Vec));
     }
+#if defined(__XSDK__)
+    // As Vec<N,T>'s: a T* is aligned for T.
+    SKVX_ALWAYS_INLINE static Vec Load(const T* ptr) {
+        Vec v;
+        v.lo = Vec<1,T>::Load(ptr);
+        v.hi = Vec<1,T>::Load(ptr + 1);
+        return v;
+    }
+    SKVX_ALWAYS_INLINE void store(T* ptr) const {
+        this->lo.store(ptr);
+        this->hi.store(ptr + 1);
+    }
+#endif
 
     SKVX_ALWAYS_INLINE T& x() { return lo.val; }
     SKVX_ALWAYS_INLINE T& y() { return hi.val; }
@@ -225,6 +265,15 @@ struct Vec<1,T> {
     SKVX_ALWAYS_INLINE void store(void* ptr) const {
         memcpy(ptr, this, sizeof(Vec));
     }
+#if defined(__XSDK__)
+    // As Vec<N,T>'s: a T* is aligned for T.
+    SKVX_ALWAYS_INLINE static Vec Load(const T* ptr) {
+        Vec v;
+        v.val = *ptr;
+        return v;
+    }
+    SKVX_ALWAYS_INLINE void store(T* ptr) const { *ptr = this->val; }
+#endif
 };
 
 // Translate from a value type T to its corresponding Mask, the result of a comparison.
@@ -595,8 +644,17 @@ SIT  T max(const Vec<1,T>& x) { return x.val; }
 SINT T min(const Vec<N,T>& x) { return std::min(min(x.lo), min(x.hi)); }
 SINT T max(const Vec<N,T>& x) { return std::max(max(x.lo), max(x.hi)); }
 
+#if defined(__XSDK__) && !SKVX_USE_SIMD
+// Lane by lane, the same choice as the select below: on xsdk's scalar build that select moves each float lane through
+// memory into an integer register and back, a load-hit-store stall each way on Xenon.
+SIT  Vec<1,T> min(const Vec<1,T>& x, const Vec<1,T>& y) { return y.val < x.val ? y : x; }
+SIT  Vec<1,T> max(const Vec<1,T>& x, const Vec<1,T>& y) { return x.val < y.val ? y : x; }
+SINT Vec<N,T> min(const Vec<N,T>& x, const Vec<N,T>& y) { return join(min(x.lo, y.lo), min(x.hi, y.hi)); }
+SINT Vec<N,T> max(const Vec<N,T>& x, const Vec<N,T>& y) { return join(max(x.lo, y.lo), max(x.hi, y.hi)); }
+#else
 SINT Vec<N,T> min(const Vec<N,T>& x, const Vec<N,T>& y) { return naive_if_then_else(y < x, y, x); }
 SINT Vec<N,T> max(const Vec<N,T>& x, const Vec<N,T>& y) { return naive_if_then_else(x < y, y, x); }
+#endif
 
 SINTU Vec<N,T> min(const Vec<N,T>& x, U y) { return min(x, Vec<N,T>(y)); }
 SINTU Vec<N,T> max(const Vec<N,T>& x, U y) { return max(x, Vec<N,T>(y)); }

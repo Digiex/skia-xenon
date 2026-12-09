@@ -85,6 +85,20 @@ A cached staging buffer is a heap block (`memalign`), so a slice must never run 
 wraps when the rounded offset is past the end; the slice then went over the heap after the buffer (Silverdash's Blades
 shell crashed in newlib's `free()`). The offset is tested first now.
 
+## SkVx on xsdk
+
+SkVx stays scalar (`SKNX_NO_SIMD`, Building), and two of its scalar paths were costly on Xenon
+(`src/base/SkVx.h`, under `__XSDK__`):
+- `Load` and `store` copy through a `void*`, which under `-mstrict-align` is a byte at a time: 16 loads and 16 stores
+  for a float4. Overloads taking a `T*` (aligned for T) move each lane as one load or store.
+- `min`, `max` and so `pin` selected by bit masks, moving each float lane into an integer register and back through
+  memory, a load-hit-store stall each way. They compare lane by lane instead, the same choice NaN included.
+
+Skia's own CPU time is a small share of AvaloniaBench's frames on the devkit (most of the render thread is managed
+code), so these move little: Skia's render time a frame 1-2% lower in its heaviest scenes (2026-12-09, two runs each:
+scroll 8.37-8.46 -> 8.21-8.22 ms, dots 14.24-14.30 -> 14.12-14.16 ms), frame rates unchanged, no scene slower, and
+every frame the same in Xenia but for the bench's live figures.
+
 ## Checks
 
 - **`blur_divcheck.c`** (any C compiler on the PC) checks the VMX blur loop's float divide against Skia's integer
